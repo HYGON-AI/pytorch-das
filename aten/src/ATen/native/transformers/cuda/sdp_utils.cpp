@@ -974,13 +974,18 @@ bool check_flash_attention_mask(sdp_params const& params, bool debug) {
       params.dropout >= 0.0 && params.dropout < 1.0 &&
       (params.dropout == 0.0 ||
        pytorch_flash::supports_cutlass_attnmask_dropout()) &&
-      q.sym_size(0) > 0 && q.sym_size(1) > 0 &&
-      k.sym_size(1) > 0 && v.sym_size(1) > 0 &&
-      k.sym_size(2) == v.sym_size(2) &&
-      (q.sym_size(3) == 64 || q.sym_size(3) == 128) &&
+      TORCH_GUARD_OR_FALSE(q.sym_size(0).sym_gt(0)) &&
+      TORCH_GUARD_OR_FALSE(q.sym_size(1).sym_gt(0)) &&
+      TORCH_GUARD_OR_FALSE(k.sym_size(1).sym_gt(0)) &&
+      TORCH_GUARD_OR_FALSE(v.sym_size(1).sym_gt(0)) &&
+      TORCH_GUARD_OR_FALSE(k.sym_size(2).sym_eq(v.sym_size(2))) &&
+      (TORCH_GUARD_OR_FALSE(q.sym_size(3).sym_eq(64)) ||
+       TORCH_GUARD_OR_FALSE(q.sym_size(3).sym_eq(128))) &&
       (q.scalar_type() == at::kHalf || q.scalar_type() == at::kBFloat16) &&
-      mask.sym_size(0) == q.sym_size(0) && mask.sym_size(1) == q.sym_size(1) &&
-      mask.sym_size(2) == q.sym_size(2) && mask.sym_size(3) == k.sym_size(2) &&
+      TORCH_GUARD_OR_FALSE(mask.sym_size(0).sym_eq(q.sym_size(0))) &&
+      TORCH_GUARD_OR_FALSE(mask.sym_size(1).sym_eq(q.sym_size(1))) &&
+      TORCH_GUARD_OR_FALSE(mask.sym_size(2).sym_eq(q.sym_size(2))) &&
+      TORCH_GUARD_OR_FALSE(mask.sym_size(3).sym_eq(k.sym_size(2))) &&
       at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Cutlass &&
       pytorch_flash::has_cutlass_attnmask_api()) {
     return true;
