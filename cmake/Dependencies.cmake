@@ -1101,7 +1101,12 @@ if(USE_ROCM)
     # CMAKE_HIP_FLAGS: flags passed to the HIP compiler for device code.
     # Architecture is handled by CMAKE_HIP_ARCHITECTURES (set in LoadHIP.cmake).
     string(APPEND CMAKE_HIP_FLAGS " --gpu-max-threads-per-block=1024")
-    string(APPEND CMAKE_HIP_FLAGS " --offload-compress --offload-compress-format=zlib -std=c++20")
+    # aicc (clang 22 based) does not understand --offload-compress-format=zlib.
+    if(DEFINED ENV{USE_AICC} AND "$ENV{USE_AICC}" STREQUAL "1")
+      string(APPEND CMAKE_HIP_FLAGS " --offload-compress -std=c++20")
+    else()
+      string(APPEND CMAKE_HIP_FLAGS " --offload-compress --offload-compress-format=zlib -std=c++20")
+    endif()
     # Pass device library path for theRock nightly builds
     if(DEFINED ENV{HIP_DEVICE_LIB_PATH})
       file(TO_CMAKE_PATH "$ENV{HIP_DEVICE_LIB_PATH}" _hip_device_lib_path)
