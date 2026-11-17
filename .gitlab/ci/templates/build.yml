@@ -1,0 +1,49 @@
+.build-template:
+  image: ${DOCKER_IMAGE}
+  timeout: 3h
+  before_script:
+    - |
+      echo "========== Resetting submodule state =========="
+      git submodule deinit --force --all || true
+      GIT_ADMIN_DIR="$(git rev-parse --absolute-git-dir)"
+      if [[ "${GIT_ADMIN_DIR}" != "${CI_PROJECT_DIR}/.git" ]]; then
+        echo "ERROR: refusing to clean unexpected Git directory: ${GIT_ADMIN_DIR}" >&2
+        exit 1
+      fi
+      rm -rf -- "${GIT_ADMIN_DIR}/modules"
+      git clean -ffdx
+      git submodule sync --recursive
+    - |
+      gcc --version
+      g++ --version
+      python3 --version
+      pypi_host="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${pypi_host%%[:/]*}"
+      if [[ "${CI_PIPELINE_SOURCE}" == "merge_request_event" ]]; then
+        git config user.email "ci@gitlab"
+        git config user.name "GitLab CI"
+        git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+        git merge "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --no-edit
+      fi
+      DTK_ROOT="${DTK_ROOT:-/opt/dtk}"
+      if [[ ! -f "${DTK_ROOT}/env.sh" ]]; then
+        wget --quiet --output-document=- -- "${DTK_PKG_URL}" | tar -xzf - -C /opt
+        mv /opt/dtk-* "${DTK_ROOT}"
+      fi
+  script:
+    - bash scripts/build_hcu.sh
+    - bash scripts/build_hcu_manylinux.sh
+    - |
+      python3 -m pip install --no-cache-dir --upgrade CIUpload
+      DTK_VER="$(tr -d '.[:space:]' < "${DTK_ROOT:-/opt/dtk}/.info/rocm_version")"
+      CIUpload REPAIR \
+        --dtk_version "${DTK_VER}" \
+        --git_commit "$(git rev-parse --short=6 HEAD)" \
+        --outputdir output \
+        -f dist/*manylinux*.whl
+  artifacts:
+    paths:
+      - dist/*.whl
+      - output/*manylinux*.whl
+      - build/bin/
+    expire_in: 7d

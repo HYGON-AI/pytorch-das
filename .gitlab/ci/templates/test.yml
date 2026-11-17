@@ -1,0 +1,50 @@
+.test-template:
+  image: ${DOCKER_IMAGE}
+  tags:
+    - ${RUNNER_TAG}
+  before_script:
+    - |
+      pypi_host="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${pypi_host%%[:/]*}"
+      DTK_ROOT="${DTK_ROOT:-/opt/dtk}"
+      if [[ ! -f "${DTK_ROOT}/env.sh" ]]; then
+        wget --quiet --output-document=- -- "${DTK_PKG_URL}" | tar -xzf - -C /opt
+        mv /opt/dtk-* "${DTK_ROOT}"
+      fi
+      source "${DTK_ROOT}/env.sh"
+      export DTK_ROOT ROCM_PATH="${DTK_ROOT}"
+      installer="$(mktemp)"
+      trap 'rm -f -- "${installer}"' EXIT
+      wget --quiet --output-document="${installer}" -- "${AICC_INSTALLER_URL}"
+      bash "${installer}" --major "${AICC_MAJOR_VERSION}" --dtk-dir "${DTK_ROOT}"
+      test -x "${DTK_ROOT}/bin/aicc"
+    - |
+      python3 -m pip install \
+        --no-cache-dir --upgrade --force-reinstall \
+        --index-url "${HCU_CI_INDEX_URL}" \
+        --trusted-host "${PIP_TRUSTED_HOST}" \
+        hcu-torch-ci
+      shopt -s nullglob
+      wheels=(dist/*manylinux*.whl)
+      shopt -u nullglob
+      [[ "${#wheels[@]}" == 1 ]]
+      export TEST_TORCH_WHEEL="${wheels[0]}"
+  script:
+    - |
+      args=(--mode "${HCU_TEST_SUITE}" --repo "${CI_PROJECT_DIR}" --torch-wheel "${TEST_TORCH_WHEEL}")
+      if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+        args+=(--devices "${HIP_VISIBLE_DEVICES}")
+      fi
+      hcu-torch-ci run "${args[@]}"
+  after_script:
+    - |
+      if [[ -d test/test-reports ]]; then
+        cp -R test/test-reports/ test-reports/
+      fi
+  artifacts:
+    when: always
+    paths:
+      - test-reports/
+    reports:
+      junit: test-reports/hcu-summary/junit.xml
+    expire_in: 7d
