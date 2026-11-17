@@ -31,7 +31,7 @@
         mv /opt/dtk-* "${DTK_ROOT}"
       fi
   script:
-    - bash scripts/build_hcu.sh
+    - bash scripts/build_hcu.sh --third-party-archive "${RESOURCE_SERVER_URL}/thirdparty/pytorch/pytorch2.14"
     - bash scripts/build_hcu_manylinux.sh
     - |
       python3 -m pip install --no-cache-dir --upgrade CIUpload
