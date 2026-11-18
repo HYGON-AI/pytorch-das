@@ -5,6 +5,9 @@
 # HCU PyTorch 2.14 build.
 # 手动编译前需先设置 RESOURCE_SERVER_URL 环境变量，再运行 bash scripts/build_hcu.sh。
 # CI 可直接传入 MAGMA_URL。
+# 传入 --third-party-archive <base_url> 可改为从该地址下载
+# third_party.zip 和 fbjni.zip 以准备第三方源码，而不是执行
+# git submodule update；不传该参数则保持原有的子模块拉取逻辑。
 
 set -Eeuo pipefail
 
@@ -21,14 +24,27 @@ case "${USE_MAGMA:-ON}" in
   0|OFF|off|FALSE|false) MAGMA_ENABLED=0 ;;
   *) MAGMA_ENABLED=1 ;;
 esac
-for arg in "$@"; do
-  case "${arg}" in
+THIRD_PARTY_ARCHIVE_URL="${THIRD_PARTY_ARCHIVE_URL:-}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --no-magma) MAGMA_ENABLED=0 ;;
+    --third-party-archive)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --third-party-archive requires a URL argument" >&2
+        exit 1
+      fi
+      THIRD_PARTY_ARCHIVE_URL="$2"
+      shift
+      ;;
+    --third-party-archive=*)
+      THIRD_PARTY_ARCHIVE_URL="${1#*=}"
+      ;;
     *)
-      echo "ERROR: unknown argument: ${arg}" >&2
+      echo "ERROR: unknown argument: $1" >&2
       exit 1
       ;;
   esac
+  shift
 done
 
 # Check DTK.
@@ -109,7 +125,7 @@ pip_install_build() {
 # Install build dependencies.
 echo "========== Installing build dependencies =========="
 CI_REQUIREMENTS="$(mktemp)"
-trap 'rm -f -- "${CI_REQUIREMENTS}"' EXIT
+trap 'rm -f -- "${CI_REQUIREMENTS}" "${THIRD_PARTY_ZIP:-}" "${FBJNI_ZIP:-}"' EXIT
 awk '!/^[[:space:]]*pip==/' .ci/docker/requirements-ci.txt > "${CI_REQUIREMENTS}"
 pip_install_build -r "${CI_REQUIREMENTS}"
 pip_install_build -r requirements.txt
@@ -136,17 +152,41 @@ fi
 # Prepare third-party sources.
 echo "========== Preparing third-party sources =========="
 git config --global --add safe.directory "${PYTORCH_ROOT}"
-for attempt in 1 2 3; do
-  if git -c submodule.external/composable_kernel.update=none \
-    submodule update --init --recursive; then
-    break
-  fi
-  if [[ "${attempt}" -eq 3 ]]; then
-    echo "ERROR: git submodule update failed after 3 attempts" >&2
-    exit 1
-  fi
-  sleep 5
-done
+if [[ -n "${THIRD_PARTY_ARCHIVE_URL}" ]]; then
+  ARCHIVE_BASE_URL="${THIRD_PARTY_ARCHIVE_URL%/}"
+  echo "========== Fetching third-party sources from ${ARCHIVE_BASE_URL} =========="
+  THIRD_PARTY_ZIP="$(mktemp -t third_party.XXXXXX.zip)"
+  FBJNI_ZIP="$(mktemp -t fbjni.XXXXXX.zip)"
+  wget -O "${THIRD_PARTY_ZIP}" "${ARCHIVE_BASE_URL}/third_party.zip"
+  wget -O "${FBJNI_ZIP}" "${ARCHIVE_BASE_URL}/fbjni.zip"
+  rm -rf -- third_party
+  unzip -q -o "${THIRD_PARTY_ZIP}" -d "${PYTORCH_ROOT}"
+  rm -rf -- android/libs/fbjni
+  mkdir -p android/libs
+  unzip -q -o "${FBJNI_ZIP}" -d android/libs
+  rm -f -- "${THIRD_PARTY_ZIP}" "${FBJNI_ZIP}"
+else
+  for attempt in 1 2 3; do
+    if git -c submodule.external/composable_kernel.update=none \
+      submodule update --init --recursive; then
+      break
+    fi
+    if [[ "${attempt}" -eq 3 ]]; then
+      echo "ERROR: git submodule update failed after 3 attempts" >&2
+      exit 1
+    fi
+    sleep 5
+  done
+fi
+
+find third_party -mindepth 2 -maxdepth 2 -name '.git' -exec rm -f -- {} +
+find android/libs/fbjni -maxdepth 1 -name '.git' -exec rm -f -- {} +
+
+find third_party/mslk -type f \( -name '*.hip' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.cc' -o -name '*.cu' -o -name '*.cuh' \) -exec sed -i 's/\r$//' {} +
+
+git init -q -- third_party/kineto
+
+find third_party/kineto -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.cc' -o -name '*.bzl' -o -name 'CMakeLists.txt' \) -exec sed -i 's/\r$//' {} +
 
 CK_REPO="${CK_REPO:-https://github.com/HYGON-AI/composable_kernel-das.git}"
 CK_COMMIT="${CK_COMMIT:-061d6ddadad580b627d1451cfb2d8a545887a942}"
