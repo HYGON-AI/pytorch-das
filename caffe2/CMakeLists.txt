@@ -936,12 +936,29 @@ if(USE_DTK)
     set_property(
       SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/hip/AdaptiveMaxPooling3d.hip"
       APPEND_STRING PROPERTY COMPILE_FLAGS
-      " -mllvm -unroll-count=2 -mllvm -unroll-allow-partial=true -mllvm -unroll-runtime=true -mllvm -unroll-force-count-leaf-only -mllvm -hcu-enable-latency-bound "
+      " -mllvm -unroll-count=2 -mllvm -unroll-allow-partial=true -mllvm -unroll-runtime=true -mllvm -unroll-force-count-leaf-only -mllvm -hcu-enable-latency-bound -mllvm -hcu-promote-loop-crossing-salu-chains=true"
     )
     set_property(
       SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/hip/BinaryDivTrueKernel.hip"
       APPEND_STRING PROPERTY COMPILE_FLAGS
       " -mllvm -unroll-max-count=2 "
+    )
+    # original_kernel (benchmark) -> fake_quantize_per_channel_affine
+    set_property(
+      SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/quantized/hip/FakeQuantizeCore.hip"
+      APPEND_STRING PROPERTY COMPILE_FLAGS
+      " -mllvm -hcu-sched-strategy=max-ilp "
+    )
+    # gather (benchmark) -> gather
+    set_property(
+      SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/hip/ScatterGatherKernel.hip"
+      APPEND_STRING PROPERTY COMPILE_FLAGS
+      " -mllvm -hcu-sched-strategy=max-ilp "
+    )
+    set_property(
+      SOURCE "${PROJECT_SOURCE_DIR}/aten/src/ATen/native/hip/UnaryLogKernels.hip"
+      APPEND_STRING PROPERTY COMPILE_FLAGS
+      " -mllvm -slp-max-look-ahead-depth=4 "
     )
   endif()
 endif()
