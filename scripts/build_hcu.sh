@@ -189,13 +189,8 @@ else
 fi
 echo "Detected DTK release: ${DTK_RELEASE}"
 
-### DTK 27.04 builds with AICC by default. Older releases keep using dcc.
 if [ -z "${USE_AICC+x}" ]; then
-    if [ "${DTK_RELEASE}" = "2704" ]; then
-        USE_AICC=1
-    else
-        USE_AICC=0
-    fi
+    USE_AICC=0
 fi
 export USE_AICC
 case "${USE_AICC}" in

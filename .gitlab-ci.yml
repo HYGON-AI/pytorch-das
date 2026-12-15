@@ -31,11 +31,13 @@ stages:
 
 variables:
   DEFAULT_DTK_DOCKER_IMAGE: "${HARBOR_SITE}/hcu/base/dtk:26.10-rockylinux8.6-py3.12"
-  # 手动运行流水线时，在 Run pipeline > Variables 中设置 MANUAL_DTK_IMAGE_TAG，可选值如下：
+  # Run pipeline defaults to the two-environment full test. Set MANUAL_FULL_TEST=false
+  # to build and upload one image selected by MANUAL_DTK_IMAGE_TAG:
   #   26.04-rockylinux8.6-py3.10
   #   26.04-rockylinux8.6-py3.12
   #   26.10-rockylinux8.6-py3.12
   #   27.04-rockylinux8.6-py3.12
+  MANUAL_FULL_TEST: "true"
   MANUAL_DTK_IMAGE_TAG: "27.04-rockylinux8.6-py3.12"
   DTK_ROOT: "/opt/dtk"
   DEVPI_URL: "${PYPI_URL}"
@@ -97,10 +99,11 @@ build:hcu:
   variables:
     USE_ROCM: "1"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($DTK_IMAGE_TAG == "26.04-rockylinux8.6-py3.10" || $DTK_IMAGE_TAG == "26.10-rockylinux8.6-py3.12")'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
-    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST == "true" && ($DTK_IMAGE_TAG == "26.04-rockylinux8.6-py3.10" || $DTK_IMAGE_TAG == "26.10-rockylinux8.6-py3.12")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST != "true" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
     - when: never
 
 test:mr:
@@ -140,6 +143,7 @@ test:full:
     RUNNER_AFTER_SCRIPT_TIMEOUT: "10m"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST == "true"'
     - when: never
 
 upload:hcu:
@@ -180,5 +184,5 @@ upload:hcu:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
-    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST != "true" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
     - when: never

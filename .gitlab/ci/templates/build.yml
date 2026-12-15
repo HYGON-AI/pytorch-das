@@ -2,7 +2,9 @@
 # DTK preinstalled in the job image to build and package wheels.
 
 .build-template:
-  timeout: 3h
+  timeout: 3h15m
+  variables:
+    RUNNER_SCRIPT_TIMEOUT: "3h"
   before_script:
     - |
       gcc --version
@@ -32,22 +34,29 @@
       export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
       echo "Using DTK ${DTK_VERSION} Python package index: ${PIP_INDEX_URL}"
   script:
-    - bash scripts/build_hcu.sh --third-party-archive
-    - MANYLINUX_OUTPUT_DIR="${CI_PROJECT_DIR}/dist" bash scripts/build_hcu_manylinux.sh
     - |
+      set -eo pipefail
+      bash scripts/build_hcu.sh --third-party-archive 2>&1 | tee build.log
+    - |
+      set -eo pipefail
+      MANYLINUX_OUTPUT_DIR="${CI_PROJECT_DIR}/dist" bash scripts/build_hcu_manylinux.sh 2>&1 | tee -a build.log
+    - |
+      set -eo pipefail
       CIUPLOAD_REQUIREMENT="CIUpload"
       if [[ -n "${CIUPLOAD_VERSION:-}" ]]; then
         CIUPLOAD_REQUIREMENT="${CIUPLOAD_REQUIREMENT}==${CIUPLOAD_VERSION}"
       fi
-      python3 -m pip install --no-cache-dir --upgrade "${CIUPLOAD_REQUIREMENT}"
+      python3 -m pip install --no-cache-dir --upgrade "${CIUPLOAD_REQUIREMENT}" 2>&1 | tee -a build.log
       GIT_COMMIT="$(git rev-parse --short=6 HEAD)"
       CIUpload REPAIR \
         --dtk_version "${DTK_VERSION}" \
         --git_commit "${GIT_COMMIT}" \
         --outputdir output \
-        -f dist/*manylinux*.whl
+        -f dist/*manylinux*.whl 2>&1 | tee -a build.log
   artifacts:
+    when: always
     paths:
+      - build.log
       - dist/*.whl
       - output/*manylinux*.whl
       - build/bin/
