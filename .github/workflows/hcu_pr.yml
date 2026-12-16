@@ -1,0 +1,244 @@
+name: hcu_pr
+run-name: "hcu_pr - ${{ github.event_name }} - ${{ github.event.pull_request.number || github.ref_name }}"
+
+on:
+  pull_request_target:
+    branches: [2.12.0-dev]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_call:
+    inputs:
+      suite:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && (github.event.action != 'labeled' || github.event.label.name == 'ready-hcu') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DTK_ROOT: /opt/dtk
+  CI_PUBLIC_ROOT: /ci_public/pytorch-das
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  AICC_INSTALLER_URL: ${{ vars.RESOURCE_SERVER_URL }}/ai_cc/Nightly/hcu_llvm_installer.sh
+
+jobs:
+  build:
+    if: >-
+      ${{ github.event_name != 'pull_request_target' ||
+          (contains(github.event.pull_request.labels.*.name, 'ready-hcu') &&
+           (github.event.action != 'labeled' || github.event.label.name == 'ready-hcu')) }}
+    runs-on: hygon-build
+    timeout-minutes: 480
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - 26.04-rockylinux8.6-py3.10
+          - 26.04-rockylinux8.6-py3.12
+          - 26.10-rockylinux8.6-py3.12
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+      options: >-
+        --network host --ipc host --shm-size=64g
+        --device=/dev/kfd --device=/dev/dri --group-add video
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --volume /ci_public/pytorch-das:/ci_public/pytorch-das
+    env:
+      MAX_JOBS: '32'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 1
+      - name: 检出 PR 合并提交
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+          mapfile -t parents < <(git cat-file -p FETCH_HEAD | sed -n 's/^parent //p')
+          [[ ${#parents[@]} -eq 2 && ${parents[0]} == "$PR_BASE_SHA" && ${parents[1]} == "$PR_HEAD_SHA" ]]
+          git checkout --detach FETCH_HEAD
+      - name: 编译 manylinux 轮包
+        run: |
+          test -f "$DTK_ROOT/env.sh"
+          version_line="$(head -n 1 "$DTK_ROOT/.dtk_version")"
+          [[ "$version_line" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]
+          dtk_version="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+          export BUILD_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${dtk_version}/+simple/"
+          host="${BUILD_PIP_INDEX_URL#*://}"
+          export BUILD_PIP_TRUSTED_HOST="${host%%[:/]*}"
+          export PIP_INDEX_URL="$BUILD_PIP_INDEX_URL" PIP_TRUSTED_HOST="$BUILD_PIP_TRUSTED_HOST"
+          bash scripts/build_hcu.sh --third-party-archive
+          bash scripts/build_hcu_manylinux.sh
+          IFS=. read -r torch_major torch_minor _ < version.txt
+          [[ "$torch_major" =~ ^[0-9]+$ && "$torch_minor" =~ ^[0-9]+$ ]]
+          wheel_dir="$CI_PUBLIC_ROOT/torch-${torch_major}.${torch_minor}/$(git rev-parse HEAD)/$GITHUB_RUN_ID/${{ matrix.image }}"
+          shopt -s nullglob
+          wheels=(dist/*manylinux*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]]
+          mkdir -p "$wheel_dir"
+          cp -f "${wheels[0]}" "$wheel_dir/"
+
+  test:
+    needs: build
+    if: ${{ needs.build.result == 'success' }}
+    runs-on: ${{ startsWith(matrix.target, '26.04-') && (matrix.mode == 'nn' && 'hygon-bw1000-1card' || 'hygon-bw1000-8card') || (matrix.mode == 'nn' && 'hygon-bw1100-1card' || 'hygon-bw1100-8card') }}
+    timeout-minutes: ${{ matrix.mode == 'full' && 4320 || matrix.mode == 'mr' && 1440 || 360 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - 26.04-rockylinux8.6-py3.10
+          - 26.10-rockylinux8.6-py3.12
+        mode: ${{ fromJSON(inputs.suite == 'full' && '["full"]' || '["mr","nn"]') }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.target }}
+      options: >-
+        --network host --ipc host --shm-size=64g
+        --device=/dev/kfd --device=/dev/dri --group-add video
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --volume /ci_public/pytorch-das:/ci_public/pytorch-das:ro
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 1
+      - name: 检出 PR 合并提交
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+          mapfile -t parents < <(git cat-file -p FETCH_HEAD | sed -n 's/^parent //p')
+          [[ ${#parents[@]} -eq 2 && ${parents[0]} == "$PR_BASE_SHA" && ${parents[1]} == "$PR_HEAD_SHA" ]]
+          git checkout --detach FETCH_HEAD
+      - name: 运行 HCU 测试
+        env:
+          TEST_MODE: ${{ matrix.mode }}
+        run: |
+          set +u
+          source "$DTK_ROOT/env.sh"
+          set -u
+          version_line="$(head -n 1 "$DTK_ROOT/.dtk_version")"
+          [[ "$version_line" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]
+          TEST_DTK="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+          TEST_PYTHON="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          export ROCM_PATH="$DTK_ROOT"
+          export HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} --gcc-toolchain=$(dirname "$(dirname "$(readlink -f "$(command -v g++)")")")"
+          installer="$(mktemp)"
+          trap 'rm -f -- "$installer"' EXIT
+          wget --quiet --output-document="$installer" -- "$AICC_INSTALLER_URL"
+          case "$TEST_DTK" in
+            2604) aicc_version=1.0.0 ;;
+            2610) aicc_version=2.0.0 ;;
+          esac
+          bash "$installer" --major "$aicc_version" --dtk-dir "$DTK_ROOT"
+          test -x "$DTK_ROOT/bin/aicc"
+          index="${PYPI_URL%/}/nightly/dtk${TEST_DTK}/+simple/"
+          host="${index#*://}"
+          python3 -m pip install --no-cache-dir --upgrade --force-reinstall \
+            --index-url "$index" --trusted-host "${host%%[:/]*}" hcu-torch-ci
+          IFS=. read -r torch_major torch_minor _ < version.txt
+          [[ "$torch_major" =~ ^[0-9]+$ && "$torch_minor" =~ ^[0-9]+$ ]]
+          wheel_dir="$CI_PUBLIC_ROOT/torch-${torch_major}.${torch_minor}/$(git rev-parse HEAD)/$GITHUB_RUN_ID/${{ matrix.target }}"
+          abi="cp${TEST_PYTHON//./}"
+          shopt -s nullglob
+          wheels=("$wheel_dir"/*"dtk${TEST_DTK}"*"-${abi}-${abi}-"*manylinux*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]]
+          devices='0,1,2,3,4,5,6,7'
+          policy=strict
+          if [[ "$TEST_MODE" == nn ]]; then devices=0; fi
+          if [[ "$TEST_MODE" == full ]]; then policy=report-only; fi
+          hcu-torch-ci run --mode "$TEST_MODE" --repo "$PWD" \
+            --torch-wheel "${wheels[0]}" --devices "$devices" \
+            --report-dir "test-reports/$TEST_MODE" --policy "$policy"
+      - name: 汇总测试结果
+        if: always()
+        run: |
+          if [[ -d test-reports ]]; then
+            while IFS= read -r summary; do
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              printf '\n' >> "$GITHUB_STEP_SUMMARY"
+            done < <(find test-reports -name summary.md -type f | sort)
+          fi
+      - name: 上传测试报告
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-${{ matrix.target }}-${{ matrix.mode }}
+          path: test-reports/
+          if-no-files-found: warn
+          retention-days: 7
+          overwrite: true
+
+      - name: 准备 JUnit XML
+        if: ${{ always() && github.event_name == 'pull_request_target' }}
+        env:
+          TEST_IMAGE: ${{ matrix.target }}
+          TEST_MODE: ${{ matrix.mode }}
+        run: |
+          source="test-reports/${TEST_MODE}/hcu-summary/junit.xml"
+          if [[ -f "$source" ]]; then
+            cp "$source" "junit-${TEST_IMAGE}-${TEST_MODE}.xml"
+          fi
+      - name: 上传 JUnit XML
+        if: ${{ always() && github.event_name == 'pull_request_target' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.target }}-${{ matrix.mode }}
+          path: junit-${{ matrix.target }}-${{ matrix.mode }}.xml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  report:
+    needs: test
+    if: ${{ always() && github.event_name == 'pull_request_target' && (needs.test.result == 'success' || needs.test.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: junit-*
+          merge-multiple: true
+          path: reports
+      - name: 检查 JUnit XML
+        id: junit
+        run: |
+          shopt -s nullglob
+          reports=(reports/*.xml)
+          if (( ${#reports[@]} > 0 )); then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: 将测试结果发布到 PR
+        if: steps.junit.outputs.available == 'true'
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: HCU 测试结果
+          check_name: HCU 测试结果

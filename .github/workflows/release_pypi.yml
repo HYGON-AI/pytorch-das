@@ -1,0 +1,92 @@
+name: release_pypi
+
+on:
+  push:
+    branches: [2.12.0-dev]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DTK_ROOT: /opt/dtk
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  CI_PUBLIC_ROOT: /ci_public/pytorch-das
+
+jobs:
+  publish:
+    runs-on: hygon-build
+    timeout-minutes: 480
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - 26.04-rockylinux8.6-py3.10
+          - 26.04-rockylinux8.6-py3.12
+          - 26.10-rockylinux8.6-py3.12
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+      options: >-
+        --network host --ipc host --shm-size=64g
+        --device=/dev/kfd --device=/dev/dri --group-add video
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --volume /ci_public/pytorch-das:/ci_public/pytorch-das
+    env:
+      MAX_JOBS: '32'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+      - name: 编译 manylinux 轮包
+        run: |
+          test -f "$DTK_ROOT/env.sh"
+          version_line="$(head -n 1 "$DTK_ROOT/.dtk_version")"
+          [[ "$version_line" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]
+          dtk_version="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+          printf 'DTK_VERSION=%s\n' "$dtk_version" >> "$GITHUB_ENV"
+          export BUILD_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${dtk_version}/+simple/"
+          host="${BUILD_PIP_INDEX_URL#*://}"
+          export BUILD_PIP_TRUSTED_HOST="${host%%[:/]*}"
+          export PIP_INDEX_URL="$BUILD_PIP_INDEX_URL" PIP_TRUSTED_HOST="$BUILD_PIP_TRUSTED_HOST"
+          bash scripts/build_hcu.sh --third-party-archive
+          bash scripts/build_hcu_manylinux.sh
+          IFS=. read -r torch_major torch_minor _ < version.txt
+          [[ "$torch_major" =~ ^[0-9]+$ && "$torch_minor" =~ ^[0-9]+$ ]]
+          wheel_dir="$CI_PUBLIC_ROOT/torch-${torch_major}.${torch_minor}/$(git rev-parse HEAD)/$GITHUB_RUN_ID/${{ matrix.image }}"
+          shopt -s nullglob
+          wheels=(dist/*manylinux*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]]
+          mkdir -p "$wheel_dir"
+          cp -f "${wheels[0]}" "$wheel_dir/"
+
+      - name: 修复发布whl包
+        run: |
+          index="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+          host="${index#*://}"
+          python3 -m pip install --no-cache-dir --upgrade --index-url "$index" \
+            --trusted-host "${host%%[:/]*}" CIUpload
+          shopt -s nullglob
+          wheels=(dist/*manylinux*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]]
+          CIUpload REPAIR --dtk_version "$DTK_VERSION" \
+            --git_commit "${GITHUB_SHA:0:6}" --outputdir output -f "${wheels[0]}"
+      - name: 上传 Nightly whl包
+        env:
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          shopt -s nullglob
+          wheels=(output/*manylinux*.whl)
+          shopt -u nullglob
+          [[ "${#wheels[@]}" -eq 1 ]]
+          CIUpload NIGHTLY --dtk_version "$DTK_VERSION" \
+            --devpi_url "$PYPI_URL" --password "$PYPI_PASSWORD" \
+            --record -f "${wheels[0]}"

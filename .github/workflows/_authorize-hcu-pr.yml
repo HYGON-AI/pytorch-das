@@ -1,41 +1,23 @@
-name: torch-hcu-pr
-run-name: "torch-hcu-pr - ${{ github.event_name }} - ${{ github.event.pull_request.number || github.ref_name }}"
+name: authorize-hcu-pr
 
 on:
-  pull_request_target:
-    branches:
-      - 2.12.0-dev
-      - 2.13.0-dev
-      - 2.14.1-dev
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
-  push:
-    branches:
-      - 2.12.0-dev
+  workflow_call:
+    outputs:
+      authorized:
+        value: ${{ jobs.authorize.outputs.authorized }}
 
 permissions:
   contents: read
-
-concurrency:
-  group: pytorch-${{ github.event.pull_request.number || github.ref_name || github.event_name }}
-  cancel-in-progress: >-
-    ${{
-      github.event_name == 'pull_request_target' &&
-      (github.event.action != 'labeled' ||
-       github.event.label.name == 'ready-hcu')
-    }}
+  issues: write
 
 jobs:
-  authorize-pr:
+  authorize:
     name: authorize HCU execution
-    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
     outputs:
       authorized: ${{ steps.authorization.outputs.authorized }}
     steps:
-      - name: Verify ready-hcu authorization
+      - name: 检查 ready-hcu 标签授权
         id: authorization
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
@@ -129,72 +111,3 @@ jobs:
               `${context.actor} authorized HCU CI for ${pullRequest.head.sha}.`
             );
             core.setOutput("authorized", "true");
-
-  pipeline:
-    name: build, test and optional publish
-    needs: authorize-pr
-    if: >-
-      ${{
-        always() &&
-        (github.event_name == 'push' ||
-         (github.event.pull_request.base.ref == '2.12.0-dev' &&
-          needs.authorize-pr.result == 'success' &&
-          needs.authorize-pr.outputs.authorized == 'true'))
-      }}
-    uses: ./.github/workflows/_pytorch-pipeline.yml
-    with:
-      suite: pr
-      source_ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || github.sha }}
-      # DTK 26.10 is temporarily disabled; run the pipeline with DTK 26.04 only.
-      dtk_variants: >-
-        [
-          {
-            "id": "dtk2604",
-            "directory": "dtk26.04",
-            "package": "DTK-26.04-rc4-centos8-x86_64.tar.gz"
-          }
-        ]
-      merge_pr: ${{ github.event_name == 'pull_request_target' }}
-      pr_base_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.sha || '' }}
-      pr_head_sha: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || '' }}
-      publish: ${{ github.event_name == 'push' && github.ref_name == '2.12.0-dev' }}
-    secrets:
-      PYPI_PASSWORD: ${{ github.event_name == 'push' && secrets.PYPI_PASSWORD || '' }}
-
-  pipeline-213:
-    name: PyTorch 2.13 build and test
-    needs: authorize-pr
-    if: >-
-      ${{
-        github.event_name == 'pull_request_target' &&
-        github.event.pull_request.base.ref == '2.13.0-dev' &&
-        needs.authorize-pr.result == 'success' &&
-        needs.authorize-pr.outputs.authorized == 'true'
-      }}
-    uses: HYGON-AI/pytorch-das/.github/workflows/github-ci.yml@2.13.0-dev
-    with:
-      suite: pr
-      source_ref: ${{ github.event.pull_request.base.sha }}
-      merge_pr: true
-      pr_base_sha: ${{ github.event.pull_request.base.sha }}
-      pr_head_sha: ${{ github.event.pull_request.head.sha }}
-      publish: false
-
-  pipeline-214:
-    name: PyTorch 2.14.1 build and test
-    needs: authorize-pr
-    if: >-
-      ${{
-        github.event_name == 'pull_request_target' &&
-        github.event.pull_request.base.ref == '2.14.1-dev' &&
-        needs.authorize-pr.result == 'success' &&
-        needs.authorize-pr.outputs.authorized == 'true'
-      }}
-    uses: HYGON-AI/pytorch-das/.github/workflows/github-ci.yml@2.14.1-dev
-    with:
-      suite: pr
-      source_ref: ${{ github.event.pull_request.base.sha }}
-      merge_pr: true
-      pr_base_sha: ${{ github.event.pull_request.base.sha }}
-      pr_head_sha: ${{ github.event.pull_request.head.sha }}
-      publish: false

@@ -29,12 +29,23 @@ source "${DTK_ROOT}/env.sh"
 set -u
 cd "${PYTORCH_ROOT}"
 
-if [ -d /opt/intel/mkl/lib/intel64_lin ]; then
-    export MKL_LIB_DIR=/opt/intel/mkl/lib/intel64_lin
-elif [ -d /opt/intel/oneapi/mkl/latest/lib ]; then
-    export MKL_LIB_DIR=/opt/intel/oneapi/mkl/latest/lib
-else
-    echo "ERROR: cannot find MKL lib directory" >&2
+MKL_CANDIDATES=(
+    "${MKL_LIB_DIR:-}"
+    /opt/intel/mkl/lib/intel64_lin
+    /opt/intel/mkl/lib/intel64
+    /opt/intel/oneapi/mkl/latest/lib
+    /opt/intel/oneapi/mkl/latest/lib/intel64
+)
+for candidate in "${MKL_CANDIDATES[@]}"; do
+    if [ -n "${candidate}" ] \
+        && { [ -e "${candidate}/libmkl_core.so" ] || [ -e "${candidate}/libmkl_core.so.2" ]; } \
+        && { [ -e "${candidate}/libmkl_def.so" ] || [ -e "${candidate}/libmkl_def.so.2" ]; }; then
+        export MKL_LIB_DIR="${candidate}"
+        break
+    fi
+done
+if [ -z "${MKL_LIB_DIR:-}" ]; then
+    echo "ERROR: cannot find MKL runtime libraries" >&2
     exit 1
 fi
 
@@ -44,7 +55,7 @@ if [ -z "${TORCH_LOCATION}" ]; then
     exit 1
 fi
 export TORCH_LOCATION
-export LD_LIBRARY_PATH="${TORCH_LOCATION}/torch/lib:${MKL_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${TORCH_LOCATION}/torch/lib:${MKL_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 python3 -m pip install \
     --default-timeout=1000 \
