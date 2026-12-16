@@ -1,0 +1,16 @@
+name: hcu_full
+run-name: "hcu_full - ${{ github.event_name }} - ${{ github.ref_name || 'scheduled' }}"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 16 * * 5"
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    uses: ./.github/workflows/hcu_pr.yml
+    with:
+      suite: full
