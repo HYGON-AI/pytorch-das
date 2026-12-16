@@ -129,16 +129,23 @@ endmacro()
 # even with another spelling of the same path, makes CMake delete the whole
 # cache and reconfigure. Not "DEFINED": a failed check_language(HIP) caches
 # NOTFOUND, and that still needs the lookup below.
+# USE_AICC=1: the aicc driver is a standalone executable (not inside
+# HIP_CLANG_PATH), so it must be selected explicitly; the default dcc
+# lives in ${ROCM_PATH}/llvm/bin, which aillvm/bin does not have.
 if(NOT CMAKE_HIP_COMPILER)
-  if(DEFINED ENV{HIP_CLANG_PATH})
+  if(DEFINED ENV{USE_AICC} AND "$ENV{USE_AICC}" STREQUAL "1")
+    set(CMAKE_HIP_COMPILER "$ENV{ROCM_PATH}/bin/aicc")
+  elseif(DEFINED ENV{HIP_CLANG_PATH})
     file(TO_CMAKE_PATH "$ENV{HIP_CLANG_PATH}" _hip_clang_dir)
   else()
     set(_hip_clang_dir "${ROCM_PATH}/llvm/bin")
   endif()
-  if(WIN32)
-    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++.exe")
-  else()
-    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/dcc")
+  if(NOT CMAKE_HIP_COMPILER)
+    if(WIN32)
+      set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++.exe")
+    else()
+      set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/dcc")
+    endif()
   endif()
   if(NOT EXISTS "${CMAKE_HIP_COMPILER}")
     message(FATAL_ERROR "HIP compiler not found at ${CMAKE_HIP_COMPILER}")

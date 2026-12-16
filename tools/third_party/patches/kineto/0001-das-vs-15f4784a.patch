@@ -571,6 +571,20 @@ index ca3d6d0..61fbb91 100644
      if (item->type != ROCTRACER_ACTIVITY_ASYNC) {
        continue;
      }
+diff --git a/libkineto/src/RocprofLogger.cpp b/libkineto/src/RocprofLogger.cpp
+index 2988dec..16583aa 100644
+--- a/libkineto/src/RocprofLogger.cpp
++++ b/libkineto/src/RocprofLogger.cpp
+@@ -600,7 +600,8 @@ void RocprofLogger::api_callback(
+             args.gridSize.y,
+             args.gridSize.z,
+             args.groupSize,
+-            args.stream);
++            args.stream,
++            std::string());
+         insert_row_to_buffer(row);
+ 
+       }
 diff --git a/libkineto/src/RoctracerActivity.h b/libkineto/src/RoctracerActivity.h
 new file mode 100644
 index 0000000..81b429d

@@ -1,0 +1,154 @@
+# PyTorch 2.14.1 HCU GitLab CI Pipeline
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "2.14.1-dev"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.14.1-dev"'
+    - when: never
+
+default:
+  interruptible: true
+
+stages:
+  - quality-gate
+  - build
+  - test-basic
+  - test-full
+  - publish
+
+variables:
+  DOCKER_IMAGE: "${HARBOR_SITE}/dev/dev:rockylinux8.6-mpi5.0-gcc13.3-cmake3.29-py3.12-mkl2024.2.0.664"
+  DTK_VERSION: "2610"
+  DTK_PACKAGE_PATH: "dtk26.10/DTK-26.10-CentOS8.5-x86_64.tar.gz"
+  DTK_PKG_URL: "${RESOURCE_SERVER_URL}/dtk-pkg/${DTK_PACKAGE_PATH}"
+  PIP_INDEX_URL: "${PYPI_URL}/nightly/dtk${DTK_VERSION}/+simple/"
+  BUILD_PIP_INDEX_URL: "${PIP_INDEX_URL}"
+  HCU_CI_INDEX_URL: "${PIP_INDEX_URL}"
+  DEVPI_URL: "${PYPI_URL}"
+  AICC_INSTALLER_URL: "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+  AICC_MAJOR_VERSION: "2.0.0"
+  MAGMA_URL: "${RESOURCE_SERVER_URL}/thirdparty/pytorch/magma_v2.8.0-hip_DTK26.10/MAGMA-v2.8.0_hip.dtk26.10-16Oct2026.tar.gz"
+  MAGMA_SHA256: "ebd3f355981ee9f7b5405ab53a826c85741ff076821372e3eba6324e09dfd9f5"
+  GIT_SUBMODULE_STRATEGY: none
+  GIT_DEPTH: 0
+
+include:
+  - local: .gitlab/ci/templates/build.yml
+  - local: .gitlab/ci/templates/test.yml
+
+quality-gate:
+  stage: quality-gate
+  image: ${DOCKER_IMAGE}
+  tags:
+    - nmz
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "2.14.1-dev"'
+  variables:
+    GIT_STRATEGY: clone
+  before_script:
+    - |
+      QUALITY_GATE_INDEX_URL="${PYPI_URL%/}/nightly/dtk/+simple/"
+      pypi_host="${QUALITY_GATE_INDEX_URL#*://}"
+      export PIP_TRUSTED_HOST="${pypi_host%%[:/]*}"
+  script:
+    - python3 -m pip install 'hygon_quality_gate[scanners]' -i "${QUALITY_GATE_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
+    - python3 -m hygon_pr_gate.install_tools
+    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+    - quality-pr-scan --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "${CI_COMMIT_SHA}"
+
+build[dtk2610-py312]:
+  stage: build
+  extends: .build-template
+  tags:
+    - nmz
+  variables:
+    MAX_JOBS: "32"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.14.1-dev"'
+
+test:mr[dtk2610-py312]:
+  stage: test-basic
+  extends: .test-template
+  needs:
+    - job: build[dtk2610-py312]
+      artifacts: true
+  timeout: 12h
+  parallel:
+    matrix:
+      - RUNNER_TAG: ["nmz", "bw"]
+  variables:
+    HCU_TEST_SUITE: "mr"
+    HIP_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+
+test:nn[dtk2610-py312]:
+  stage: test-basic
+  extends: .test-template
+  needs:
+    - job: build[dtk2610-py312]
+      artifacts: true
+  timeout: 4h
+  parallel:
+    matrix:
+      - RUNNER_TAG: ["nmz", "bw"]
+  variables:
+    HCU_TEST_SUITE: "nn"
+    HIP_VISIBLE_DEVICES: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+
+test:full[dtk2610-py312]:
+  stage: test-full
+  extends: .test-template
+  needs:
+    - job: build[dtk2610-py312]
+      artifacts: true
+  timeout: 72h
+  parallel:
+    matrix:
+      - RUNNER_TAG: ["nmz", "bw"]
+  variables:
+    HCU_TEST_SUITE: "full"
+    HIP_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+    RUNNER_SCRIPT_TIMEOUT: "71h30m"
+    RUNNER_AFTER_SCRIPT_TIMEOUT: "10m"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+    - when: never
+
+upload[dtk2610-py312]:
+  stage: publish
+  interruptible: false
+  image: ${DOCKER_IMAGE}
+  tags:
+    - nmz
+  needs:
+    - job: build[dtk2610-py312]
+      artifacts: true
+  before_script:
+    - |
+      pypi_host="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${pypi_host%%[:/]*}"
+      python3 -m pip install --no-cache-dir --upgrade CIUpload
+  script:
+    - |
+      CIUpload NIGHTLY \
+        --devpi_url "${DEVPI_URL}" \
+        --password "${devpi_nightly_password}" \
+        --dtk_pkg_name "${DTK_PACKAGE_PATH##*/}" \
+        --record \
+        -f output/*manylinux*.whl
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.14.1-dev"'
+    - when: never
