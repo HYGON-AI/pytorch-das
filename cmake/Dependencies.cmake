@@ -1091,6 +1091,11 @@ if(USE_ROCM)
     else()
       string(APPEND CMAKE_HIP_FLAGS " --offload-compress --offload-compress-format=zlib -std=c++20")
     endif()
+
+    if(DEFINED ENV{USE_AICC} AND "$ENV{USE_AICC}" STREQUAL "1")
+      string(APPEND CMAKE_HIP_FLAGS " -mllvm -hcu-use-gfx938-sched-model-v2 -mllvm -hcu-skip-exec-mask-on-uniform-branch=true -munsafe-fp-atomics")
+    endif()
+
     # Pass device library path for theRock nightly builds
     if(DEFINED ENV{HIP_DEVICE_LIB_PATH})
       file(TO_CMAKE_PATH "$ENV{HIP_DEVICE_LIB_PATH}" _hip_device_lib_path)
