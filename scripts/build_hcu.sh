@@ -8,8 +8,9 @@
 ### 1. 运行本脚本前须安装 DTK，默认路径为 /opt/dtk。
 ### 2. 默认使用脚本所在仓库的当前 checkout；代码仓库地址和分支仅在需要自行拉取时配置。
 ### 3. 本脚本依赖编译镜像自带 GCC 工具链，无需额外激活。
-### 4. 三方库通过 git submodule 拉取，并使用 tools/third_party/apply_patches.sh 应用仓库补丁。
-### 5. MAGMA 和 manylinux 出包默认启用；如需跳过 MAGMA（USE_MAGMA=0），请追加参数 --no-magma。
+### 4. 默认通过 git submodule 拉取三方库；--third-party-archive 使用 ZIP 包。
+### 5. MAGMA 默认启用；如需跳过 MAGMA（USE_MAGMA=0），请追加参数 --no-magma。
+### 6. manylinux 出包请在编译完成后单独执行 scripts/build_hcu_manylinux.sh。
 
 set -Eeuo pipefail
 
@@ -18,15 +19,21 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 ### 使用方式
 ### 默认编译（启用 MAGMA）：
-###   bash scripts/build_hcu.sh
+###   RESOURCE_SERVER_URL="资源服务器地址" bash scripts/build_hcu.sh
 ### 关闭 MAGMA（跳过下载，USE_MAGMA=0）：
-###   bash scripts/build_hcu.sh --no-magma
+###   RESOURCE_SERVER_URL="资源服务器地址" bash scripts/build_hcu.sh --no-magma
+### 使用 CI 三方包：
+###   RESOURCE_SERVER_URL="资源服务器地址" bash scripts/build_hcu.sh --third-party-archive
 
 MAGMA_ENABLED=1
+THIRD_PARTY_ARCHIVE_ENABLED=0
 for arg in "$@"; do
     case "$arg" in
         --no-magma)
             MAGMA_ENABLED=0
+            ;;
+        --third-party-archive)
+            THIRD_PARTY_ARCHIVE_ENABLED=1
             ;;
         *)
             echo "ERROR: unknown argument: $arg" >&2
@@ -45,6 +52,10 @@ export DTK_ROOT="${DTK_ROOT:-/opt/dtk}"
 export RESOURCE_SERVER_URL="${RESOURCE_SERVER_URL:-}"
 export MAGMA_URL="${MAGMA_URL:-}"
 export MAGMA_SHA256="${MAGMA_SHA256:-}"
+export THIRD_PARTY_ARCHIVE_SOURCE="${THIRD_PARTY_ARCHIVE_SOURCE:-${RESOURCE_SERVER_URL%/}/thirdparty/pytorch/pytorch2.12/third_party_mayp_0924.zip}"
+export FBJNI_ARCHIVE_SOURCE="${FBJNI_ARCHIVE_SOURCE:-${RESOURCE_SERVER_URL%/}/thirdparty/pytorch/pytorch2.12/fbjni.zip}"
+export BUILD_PIP_INDEX_URL="${BUILD_PIP_INDEX_URL:-https://mirrors.huaweicloud.com/artifactory/pypi-public/simple}"
+export BUILD_PIP_TRUSTED_HOST="${BUILD_PIP_TRUSTED_HOST:-}"
 
 if [ ! -f "${DTK_ROOT}/env.sh" ]; then
     echo "ERROR: DTK is not installed at ${DTK_ROOT}" >&2
@@ -88,39 +99,48 @@ export WORK_SPACE
 export DISTDIR=${WORK_SPACE}/dist
 
 ### 设置 MKL 路径
-### 老镜像通常是 /opt/intel/mkl/lib/intel64_lin；
-### 当前部分容器是 oneAPI MKL，例如 /opt/intel/oneapi/mkl/latest/lib。
-if [ -d /opt/intel/mkl/lib/intel64_lin ]; then
-    export MKL_LIB_DIR=/opt/intel/mkl/lib/intel64_lin
-elif [ -d /opt/intel/oneapi/mkl/latest/lib ]; then
-    export MKL_LIB_DIR=/opt/intel/oneapi/mkl/latest/lib
-else
-    echo "ERROR: cannot find MKL lib directory" >&2
+### 镜像里这些目录可能存在但不含 MKL 运行库，必须校验库文件再选定。
+MKL_LIB_DIR="${MKL_LIB_DIR:-}"
+mkl_candidates=(
+    "${MKL_LIB_DIR}"
+    /opt/intel/oneapi/mkl/2024.2/lib
+    /opt/intel/mkl/lib/intel64_lin
+    /opt/intel/mkl/lib/intel64
+    /opt/intel/oneapi/mkl/latest/lib
+    /opt/intel/oneapi/mkl/latest/lib/intel64
+)
+MKL_LIB_DIR=""
+for candidate in "${mkl_candidates[@]}"; do
+    if [ -n "${candidate}" ] \
+        && { [ -e "${candidate}/libmkl_core.so" ] || [ -e "${candidate}/libmkl_core.so.2" ]; } \
+        && { [ -e "${candidate}/libmkl_def.so" ] || [ -e "${candidate}/libmkl_def.so.2" ]; }; then
+        MKL_LIB_DIR="${candidate}"
+        break
+    fi
+done
+if [ -z "${MKL_LIB_DIR}" ]; then
+    echo "ERROR: no usable MKL runtime found in: ${mkl_candidates[*]}" >&2
     exit 1
 fi
+export MKL_LIB_DIR
+echo ">>>>>>>>>>MKL: ${MKL_LIB_DIR}<<<<<<<<<<"
 
-copy_mkl_lib() {
-    local name="$1"
-    local dst_dir="$2"
-
-    mkdir -p "${dst_dir}"
-    if [ -f "${MKL_LIB_DIR}/${name}" ]; then
-        cp "${MKL_LIB_DIR}/${name}" "${dst_dir}/${name}"
-    elif [ -f "${MKL_LIB_DIR}/${name}.2" ]; then
-        cp "${MKL_LIB_DIR}/${name}.2" "${dst_dir}/${name}"
-    else
-        echo "ERROR: cannot find ${name} or ${name}.2 in ${MKL_LIB_DIR}" >&2
-        exit 1
-    fi
-}
-
-### 同时保留 .so.2 实体文件和 .so 软链接，兼容 PyTorch 与 MAGMA 的依赖名
+### MKL 可能只提供 .so 或 .so.2；带版本号时额外建 .so 软链接，
+### 兼容 PyTorch 与 MAGMA 各自记录的依赖名。
 copy_mkl_lib_pair() {
     local base_name="$1"
     local dst_dir="$2"
 
-    copy_mkl_lib "${base_name}.so.2" "${dst_dir}"
-    ln -sfn "${base_name}.so.2" "${dst_dir}/${base_name}.so"
+    mkdir -p "${dst_dir}"
+    if [ -e "${MKL_LIB_DIR}/${base_name}.so.2" ]; then
+        cp -L -- "${MKL_LIB_DIR}/${base_name}.so.2" "${dst_dir}/${base_name}.so.2"
+        ln -sfn "${base_name}.so.2" "${dst_dir}/${base_name}.so"
+    elif [ -e "${MKL_LIB_DIR}/${base_name}.so" ]; then
+        cp -L -- "${MKL_LIB_DIR}/${base_name}.so" "${dst_dir}/${base_name}.so"
+    else
+        echo "ERROR: cannot find ${base_name}.so or ${base_name}.so.2 in ${MKL_LIB_DIR}" >&2
+        exit 1
+    fi
 }
 
 ### 导入 DTK 内置环境变量
@@ -160,10 +180,9 @@ fi
 ### 设置 PyTorch 编译所需的 DTK/ROCm 环境
 export ROCM_PATH="${DTK_ROOT}"
 export HIP_PATH="${ROCM_PATH}/hip"
-export PYTHON_VERSION="$(python3 -c 'import platform; print(platform.python_version())')"
 export PATH="${ROCM_PATH}/bin:${ROCM_PATH}/llvm/bin:${ROCM_PATH}/hcc/bin:${ROCM_PATH}/hip/bin:${ROCM_PATH}/miopen/bin:${PATH}"
 export HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} --gcc-toolchain=$(dirname "$(dirname "$(readlink -f "$(command -v g++)")")")"
-export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${ROCM_PATH}/hip/lib:${ROCM_PATH}/llvm/lib:${ROCM_PATH}/opencl/lib/x86_64:${ROCM_PATH}/miopen/lib:${ROCM_PATH}/rocblas/lib:${ROCM_PATH}/magma/lib:${MKL_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${ROCM_PATH}/lib64:${ROCM_PATH}/hip/lib:${ROCM_PATH}/llvm/lib:${ROCM_PATH}/opencl/lib/x86_64:${ROCM_PATH}/miopen/lib:${ROCM_PATH}/rocblas/lib:${ROCM_PATH}/magma/lib:${MKL_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export MIOPEN_SYSTEM_DB_PATH="${ROCM_PATH}/miopen/share/miopen/db/"
 export PYTORCH_CUSTOM_SUFFIX=''
 
@@ -221,36 +240,63 @@ fi
 ### 更新第三方库并应用仓库补丁
 echo ">>>>>>>>>>third party<<<<<<<<<<"
 cd "${WORK_SPACE}"
-# 清理旧子模块工作区和缓存，避免残留源码与当前提交指定的版本混用。
-git submodule deinit --force --all || true
-GIT_MODULES_DIR="$(git rev-parse --git-dir)/modules"
-rm -rf -- "${GIT_MODULES_DIR}"
-
-SUBMODULE_MAX_ATTEMPTS=3
-for ((attempt = 1; attempt <= SUBMODULE_MAX_ATTEMPTS; attempt++)); do
-    echo "Updating git submodules (attempt ${attempt}/${SUBMODULE_MAX_ATTEMPTS})"
-    git submodule sync --recursive
-    if git -c http.version=HTTP/1.1 submodule update --init --recursive; then
-        missing_submodules="$(git submodule status --recursive | awk '$1 ~ /^-/ { print $2 }')"
-        if [ -z "${missing_submodules}" ]; then
-            break
-        fi
-        echo "ERROR: uninitialized submodules remain: ${missing_submodules}" >&2
-    fi
-    if (( attempt == SUBMODULE_MAX_ATTEMPTS )); then
-        echo "ERROR: failed to update git submodules after ${SUBMODULE_MAX_ATTEMPTS} attempts" >&2
-        exit 1
-    fi
-    echo "WARNING: submodule update failed; retrying in $((attempt * 10)) seconds" >&2
-    sleep "$((attempt * 10))"
-done
-
-cd "${WORK_SPACE}"
 if [ ! -f tools/third_party/apply_patches.sh ]; then
     echo "ERROR: tools/third_party/apply_patches.sh does not exist" >&2
     exit 1
 fi
-bash tools/third_party/apply_patches.sh
+if [ "${THIRD_PARTY_ARCHIVE_ENABLED}" = "1" ]; then
+    command -v unzip >/dev/null 2>&1 || {
+        echo "ERROR: unzip is required for --third-party-archive" >&2
+        exit 1
+    }
+    fetch_archive() {
+        local source="$1" destination="$2" variable_name="$3"
+        case "${source}" in
+            http://*|https://*) wget --quiet --output-document="${destination}" -- "${source}" ;;
+            *) test -f "${source}" || { echo "ERROR: ${variable_name} does not exist: ${source}" >&2; exit 1; }
+               cp -- "${source}" "${destination}" ;;
+        esac
+    }
+    archive_stage="$(mktemp -d "${WORK_SPACE}/.third-party-archive.XXXXXX")"
+    fetch_archive "${THIRD_PARTY_ARCHIVE_SOURCE}" "${archive_stage}/third_party.zip" THIRD_PARTY_ARCHIVE_SOURCE
+    fetch_archive "${FBJNI_ARCHIVE_SOURCE}" "${archive_stage}/fbjni.zip" FBJNI_ARCHIVE_SOURCE
+    mkdir -p "${archive_stage}/source/android/libs"
+    unzip -q "${archive_stage}/third_party.zip" -d "${archive_stage}/source"
+    unzip -q "${archive_stage}/fbjni.zip" -d "${archive_stage}/source/android/libs"
+    test -d "${archive_stage}/source/third_party/kineto/libkineto"
+    test -d "${archive_stage}/source/android/libs/fbjni"
+    # The CI archive already contains the other third-party patches.
+    command -v patch >/dev/null 2>&1 || { echo "ERROR: patch is required for --third-party-archive" >&2; exit 1; }
+    kineto_dir="${archive_stage}/source/third_party/kineto"
+    sed -i 's/\r$//' "${kineto_dir}/libkineto/CMakeLists.txt"
+    tr -d '\r' < "${WORK_SPACE}/tools/third_party/patches/kineto/0003-das-fix-kineto-select-available-profiler.patch" \
+        | patch --batch --forward -p1 -d "${kineto_dir}"
+    rm -rf -- third_party android/libs/fbjni
+    mv "${archive_stage}/source/third_party" third_party
+    mv "${archive_stage}/source/android/libs/fbjni" android/libs/fbjni
+    rm -rf -- "${archive_stage}"
+else
+    # Clean stale submodule state before recursively initializing GitHub sources.
+    git submodule deinit --force --all || true
+    GIT_MODULES_DIR="$(git rev-parse --git-dir)/modules"
+    rm -rf -- "${GIT_MODULES_DIR}"
+    SUBMODULE_MAX_ATTEMPTS=3
+    for ((attempt = 1; attempt <= SUBMODULE_MAX_ATTEMPTS; attempt++)); do
+        git submodule sync --recursive
+        if git -c http.version=HTTP/1.1 submodule update --init --recursive; then
+            missing_submodules="$(git submodule status --recursive | awk '$1 ~ /^-/ { print $2 }')"
+            if [[ -z "${missing_submodules}" ]]; then
+                break
+            fi
+        fi
+        if (( attempt == SUBMODULE_MAX_ATTEMPTS )); then
+            echo "ERROR: submodule initialization failed after ${SUBMODULE_MAX_ATTEMPTS} attempts" >&2
+            exit 1
+        fi
+        sleep "$((attempt * 10))"
+    done
+    bash tools/third_party/apply_patches.sh
+fi
 
 ### 返回 PyTorch 目录下
 cd "${WORK_SPACE}"
@@ -262,10 +308,14 @@ echo "Build Python: ${PYTHON_BIN}"
 "${PYTHON_BIN}" -m pip --version
 
 pip_install_build() {
-    "${PYTHON_BIN}" -m pip install \
-        --index-url https://mirrors.huaweicloud.com/artifactory/pypi-public/simple \
-        --default-timeout=1000 \
-        "$@"
+    local -a pip_args=(
+        --index-url "${BUILD_PIP_INDEX_URL}"
+        --default-timeout=1000
+    )
+    if [ -n "${BUILD_PIP_TRUSTED_HOST}" ]; then
+        pip_args+=(--trusted-host "${BUILD_PIP_TRUSTED_HOST}")
+    fi
+    "${PYTHON_BIN}" -m pip install "${pip_args[@]}" "$@"
 }
 
 ### pip 由基础镜像维护，安装 CI 依赖时跳过 requirements-ci.txt 中的 pip 条目。
@@ -375,6 +425,7 @@ USE_GFLAGS=1 \
 USE_ROCM_CK_GEMM=0 \
 USE_ROCM_CK_SDPA=0 \
 USE_CUFILE=0 \
+USE_HIPFILE=0 \
 USE_NINJA=ON \
 python3 -m build --wheel --no-isolation
 
@@ -386,6 +437,3 @@ if [ "${#WHEELS[@]}" -ne 1 ]; then
     exit 1
 fi
 python3 -m pip install --no-deps --force-reinstall "${WHEELS[0]}"
-
-### 修复并生成 manylinux wheel
-bash "${SCRIPT_DIR}/build_hcu_manylinux.sh"
