@@ -16,7 +16,8 @@ from torch._inductor.virtualized import V
 from torch.nn.attention.flex_attention import _Backend
 from torch.utils._sympy.functions import FloorDiv, Mod
 
-from ...ir import ComputedBuffer, ExternKernel, FixedLayout, TensorBox
+from ... import config
+from ...ir import ComputedBuffer, ExpandView, ExternKernel, FixedLayout, TensorBox
 from ...lowering import empty, empty_strided, lowerings, register_lowering, to_dtype
 from ...select_algorithm import (
     autotune_select_algorithm,
@@ -49,6 +50,7 @@ from .flex_flash_attention import (
     is_trivial_mask_graph,
     is_trivial_score_graph,
 )
+from .flex_gluon import _call_qsa_gluon, _QSA_FORWARD_INPUT_COUNT, _qsa_gluon_inputs
 
 
 if TYPE_CHECKING:
@@ -183,6 +185,31 @@ def flex_attention(
     ) = block_mask
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    use_hip_optimization, qsa_inputs = _select_hip_optimization(
+        query,
+        key,
+        value,
+        block_mask,
+        scale,
+        backend,
+        kernel_options,
+        subgraph,
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+    )
+    if qsa_inputs is not None:
+        out, lse = _call_qsa_gluon(
+            "flex_attention_gluon_forward",
+            query,
+            key,
+            value,
+            *qsa_inputs[:_QSA_FORWARD_INPUT_COUNT],
+            float(scale),
+        )
+        max_scores = empty_strided(
+            query.get_size()[:-1], None, dtype=torch.float32, device=query.get_device()
+        )
+        return out, lse, max_scores
 
     # Early check for FLASH backend: detect unsupported captured scalars before
     # building subgraph buffers (which can trigger unbacked_bindings errors)
@@ -341,16 +368,10 @@ def flex_attention(
 
     B = Bq
 
-    seq_q_divisible = V.graph.sizevars.statically_known_true(
-        sympy.Eq(Mod(seq_len_q, 128), 0)
+    kernel_options.setdefault(
+        "IS_DIVISIBLE",
+        _are_seq_lens_aligned(seq_len_q, seq_len_kv, use_hip_optimization),
     )
-    seq_kv_divisible = V.graph.sizevars.statically_known_true(
-        sympy.Eq(Mod(seq_len_kv, 128), 0)
-    )
-    if seq_q_divisible and seq_kv_divisible:
-        kernel_options.setdefault("IS_DIVISIBLE", True)
-    else:
-        kernel_options.setdefault("IS_DIVISIBLE", False)
 
     # NB it is okay that the v_head_dim is different
     # We are using these to match fill order of the output.
@@ -400,9 +421,33 @@ def flex_attention(
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
-    configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
-        head_dim, dtype, query.get_device().type
-    )
+    if use_hip_optimization:
+        from ...template_heuristics import triton
+
+        kernel_options["FLEX_HIP_BF16"] = True
+        kernel_options["FLEX_ALIGNED_FWD"] = kernel_options["IS_DIVISIBLE"]
+        props = torch.cuda.get_device_properties(query.get_device())
+        # Reduce each tile immediately to lower register pressure on gfx936.
+        if (
+            head_dim == 128
+            and kernel_options.get("BLOCK_M", 64) == 64
+            and kernel_options.get("BLOCK_N", 64) == 64
+            and V.graph.sizevars.statically_known_equals(seq_len_q, seq_len_kv)
+            and props.gcnArchName.split(":")[0] == "gfx936"
+        ):
+            kernel_options["FLEX_DEFER_SUM"] = False
+        configs = [
+            triton.FlexConfig(
+                block_m=64,
+                block_n=32 if head_dim > 128 else 64,
+                num_stages=1,
+                num_warps=4,
+            )
+        ]
+    else:
+        configs: list[FlexConfig] = V.choices.get_flex_attention_fwd_configs(
+            head_dim, dtype, query.get_device().type
+        )
 
     # Mark SPARSE_KV_BLOCK_SIZE & SPARSE_Q_BLOCK_SIZE as static shapes and add guards.
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_KV_BLOCK_SIZE)
@@ -735,6 +780,33 @@ def flex_attention_backward(*args, **kwargs):
     )
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
+    use_hip_optimization, qsa_inputs = _select_hip_optimization(
+        query,
+        key,
+        value,
+        block_mask,
+        scale,
+        backend,
+        kernel_options,
+        fw_graph,
+        score_mod_other_buffers,
+        mask_mod_other_buffers,
+        grad_logsumexp,
+    )
+    if qsa_inputs is not None:
+        dq, dk, dv = _call_qsa_gluon(
+            "flex_attention_gluon_backward",
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            grad_out,
+            *qsa_inputs,
+            float(scale),
+        )
+        return dq, dk, dv, ()
+
     if backend == "FLASH":
         score_mod_other_buffers = realize_captures_for_cutedsl(score_mod_other_buffers)
         mask_mod_other_buffers = realize_captures_for_cutedsl(mask_mod_other_buffers)
@@ -756,16 +828,10 @@ def flex_attention_backward(*args, **kwargs):
     kernel_options.setdefault("ROWS_GUARANTEED_SAFE", False)
     kernel_options.setdefault("BLOCKS_ARE_CONTIGUOUS", False)
     kernel_options.setdefault("WRITE_DQ", True)
-    seq_q_divisible = V.graph.sizevars.statically_known_true(
-        sympy.Eq(Mod(seq_len_q, 128), 0)
+    kernel_options.setdefault(
+        "IS_DIVISIBLE",
+        _are_seq_lens_aligned(seq_len_q, seq_len_kv, use_hip_optimization),
     )
-    seq_kv_divisible = V.graph.sizevars.statically_known_true(
-        sympy.Eq(Mod(seq_len_kv, 128), 0)
-    )
-    if seq_q_divisible and seq_kv_divisible:
-        kernel_options.setdefault("IS_DIVISIBLE", True)
-    else:
-        kernel_options.setdefault("IS_DIVISIBLE", False)
 
     fwd_placeholder_inps = [
         create_placeholder(name, dtype, device)
@@ -863,6 +929,28 @@ def flex_attention_backward(*args, **kwargs):
             dq_kv_order_spt=dq_kv_order_spt,
         )
 
+    split_mqa_backward = (
+        use_hip_optimization
+        and not score_mod_other_buffers
+        and V.graph.sizevars.guard_or_false(
+            sympy.And(
+                sympy.Eq(Hkv, 1),
+                Hq > 1,
+                sympy.Eq(Bq, Bkv),
+                Bq * Hq * seq_len_kv * v_head_dim <= _MAX_MQA_SPLIT_ELEMENTS,
+            )
+        )
+    )
+    if split_mqa_backward:
+        # Split work across Q heads without copying K/V.
+        key, value = maybe_realize(
+            [
+                ExpandView.create(key, (Bkv, Hq, seq_len_kv, qk_head_dim)),
+                ExpandView.create(value, (Bkv, Hq, seq_len_kv, v_head_dim)),
+            ]
+        )
+        Hkv = Hq
+
     # Construct layout with stride order matching K
     key_size = [Bq, Hkv, seq_len_kv, qk_head_dim]
     key_strides = infer_dense_strides(key_size, key.get_stride())
@@ -933,9 +1021,25 @@ def flex_attention_backward(*args, **kwargs):
 
     dtype = query.get_dtype()
     head_dim = V.graph.sizevars.guard_int(query.get_size()[-1])
-    configs: list[FlexBwDConfig] = V.choices.get_flex_attention_bwd_configs(
-        head_dim, dtype, query.get_device().type
-    )
+    if use_hip_optimization:
+        from ...template_heuristics import triton
+
+        kernel_options.update(FLEX_HIP_BF16=True, waves_per_eu=4, kpack=2)
+        tile = 32 if head_dim > 128 else 64
+        configs = [
+            triton.FlexBwDConfig(
+                block_m1=16,
+                block_n1=tile,
+                block_m2=tile,
+                block_n2=tile // 2,
+                num_stages=1,
+                num_warps=4,
+            )
+        ]
+    else:
+        configs: list[FlexBwDConfig] = V.choices.get_flex_attention_bwd_configs(
+            head_dim, dtype, query.get_device().type
+        )
 
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
@@ -989,6 +1093,13 @@ def flex_attention_backward(*args, **kwargs):
         for attrib in ["kpack", "matrix_instr_nonkdim", "waves_per_eu"]:
             if hasattr(conf, attrib):
                 cur_kernel_options[attrib] = getattr(conf, attrib)
+
+        if (
+            use_hip_optimization
+            and head_dim * cur_kernel_options["BLOCK_N1"] >= _WIDE_KV_TILE_ELEMENTS
+        ):
+            # Reduce wave occupancy to limit register spills on wide K/V tiles.
+            cur_kernel_options["waves_per_eu"] = 3
 
         flex_attention_backward_template.maybe_append_choice(
             choices=choices,
@@ -1087,6 +1198,10 @@ def flex_attention_backward(*args, **kwargs):
         grad_key = lowerings[aten.sum](broadcasted_grad_key, axis=0, keepdims=True)
         grad_value = lowerings[aten.sum](broadcasted_grad_value, axis=0, keepdims=True)
 
+    if split_mqa_backward:
+        grad_key = lowerings[aten.sum](grad_key, axis=1, keepdims=True)
+        grad_value = lowerings[aten.sum](grad_value, axis=1, keepdims=True)
+
     # Cast captured grads to match original buffer dtypes. Gradients are accumulated
     # in fp32 for precision, then cast to the original dtype (e.g., bf16) here.
     captured_grads = tuple(
@@ -1120,3 +1235,72 @@ def get_bwd_subgraph_outputs(
     ]
 
     return [*subgraph_buffer, *mask_graph_buffer, *joint_output_buffers]
+
+
+_MAX_MQA_SPLIT_ELEMENTS = 2**25  # At most 64 MiB per BF16 gradient buffer.
+_WIDE_KV_TILE_ELEMENTS = 8192
+
+
+def _are_seq_lens_aligned(q_len, kv_len, use_hip_optimization):
+    sizes = V.graph.sizevars
+    q = sympy.Eq(Mod(q_len, 128), 0)
+    kv = sympy.Eq(Mod(kv_len, 128), 0)
+    aligned = sizes.statically_known_true(q) and sizes.statically_known_true(kv)
+    return aligned or (use_hip_optimization and sizes.guard_or_false(sympy.And(q, kv)))
+
+
+def _select_hip_optimization(
+    query,
+    key,
+    value,
+    block_mask,
+    scale,
+    backend,
+    options,
+    score_graph,
+    score_buffers,
+    mask_buffers,
+    grad_lse=None,
+):
+    if (
+        not torch.version.hip
+        or query.get_device().type != "cuda"
+        or backend not in ("AUTO", "TRITON")
+        or config.deterministic
+        or torch.are_deterministic_algorithms_enabled()
+        or config.max_autotune
+        or config.max_autotune_gemm
+        or any(t.get_dtype() != torch.bfloat16 for t in (query, key, value))
+        or not options.keys().isdisjoint(
+            ("num_warps", "num_stages", "GQA_SHARED_HEADS", "kpack", "waves_per_eu")
+        )
+        or any(name.startswith(("fwd_", "bwd_")) for name in options)
+    ):
+        return False, None
+
+    # Explicit tiles must divide the 128-token sparse block.
+    for name, size in options.items():
+        if not name.startswith(("BLOCK_M", "BLOCK_N")):
+            continue
+        if isinstance(size, (sympy.Symbol, sympy.Integer)):
+            size = V.graph.sizevars.guard_int(size)
+        if type(size) is not int or size < 16 or 128 % size:
+            return False, None
+    dim = query.get_size()[-1]
+    sparse_q_block, sparse_kv_block = block_mask[-3:-1]
+    use_hip_optimization = V.graph.sizevars.guard_or_false(
+        sympy.And(
+            sympy.Eq(sparse_q_block, 128),
+            sympy.Eq(sparse_kv_block, 128),
+            sympy.Or(*(sympy.Eq(dim, d) for d in (64, 128, 256))),
+            sympy.Eq(key.get_size()[-1], dim),
+            sympy.Eq(value.get_size()[-1], dim),
+        )
+    )
+    if not use_hip_optimization or grad_lse is not None or score_buffers:
+        return use_hip_optimization, None
+    if not is_trivial_score_graph(score_graph.graph_module):
+        return True, None
+    return True, _qsa_gluon_inputs(
+        query, key, value, block_mask, scale, options, mask_buffers
+    )
