@@ -33,7 +33,30 @@ load_series() {
   [[ ${#PATCH_FILES[@]} -gt 0 ]] || die "empty patch series: ${series_file}"
 }
 
-[[ $# -eq 0 ]] || die "usage: tools/third_party/apply_patches.sh"
+if [[ $# -eq 2 && "$1" == "--archive-root" ]]; then
+  archive_root="$2"
+  [[ -d "${archive_root}/third_party" ]] ||
+    die "third_party directory not found: ${archive_root}"
+  command -v patch >/dev/null 2>&1 || die "patch command is required"
+  for library in "${LIBRARIES[@]}"; do
+    submodule_dir="${archive_root}/third_party/${library}"
+    series_file="${PATCH_ROOT}/${library}/series"
+    [[ -d "${submodule_dir}" ]] || die "directory not found: ${submodule_dir}"
+    [[ -f "${series_file}" ]] || die "series file not found: ${series_file}"
+    load_series "${series_file}"
+    for patch_file in "${PATCH_FILES[@]}"; do
+      patch --dry-run --batch --forward -p1 -d "${submodule_dir}" \
+        < "${patch_file}" >/dev/null ||
+        die "third_party/${library}: patch cannot be applied: ${patch_file}"
+      patch --batch --forward -p1 -d "${submodule_dir}" \
+        < "${patch_file}" >/dev/null
+    done
+    echo "third_party/${library}: patched"
+  done
+  exit 0
+fi
+
+[[ $# -eq 0 ]] || die "usage: tools/third_party/apply_patches.sh [--archive-root DIR]"
 
 for library in "${LIBRARIES[@]}"; do
   submodule_dir="${REPO_ROOT}/third_party/${library}"

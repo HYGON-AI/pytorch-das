@@ -46,6 +46,17 @@ if(ANDROID OR IOS OR ${CMAKE_SYSTEM_NAME} STREQUAL "Linux" OR ${CMAKE_SYSTEM_NAM
 
   # Directories for NNPACK dependencies submoduled in Caffe2
   set(PYTHON_PEACHPY_SOURCE_DIR "${CAFFE2_THIRD_PARTY_ROOT}/python-peachpy" CACHE STRING "PeachPy (Python package) source directory")
+  if(NOT DEFINED PYTHON_SIX_SOURCE_DIR AND Python_EXECUTABLE)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -c "from pathlib import Path; import six; print(Path(six.__file__).parent)"
+      OUTPUT_VARIABLE _nnpack_six_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE _nnpack_six_result
+      ERROR_QUIET)
+    if(_nnpack_six_result EQUAL 0 AND EXISTS "${_nnpack_six_dir}/six.py")
+      set(PYTHON_SIX_SOURCE_DIR "${_nnpack_six_dir}")
+    endif()
+  endif()
   if(NOT DEFINED CPUINFO_SOURCE_DIR)
     set(CPUINFO_SOURCE_DIR "${CAFFE2_THIRD_PARTY_ROOT}/cpuinfo" CACHE STRING "cpuinfo source directory")
   endif()

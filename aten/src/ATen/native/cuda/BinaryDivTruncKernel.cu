@@ -21,7 +21,7 @@
 namespace at::native {
 namespace binary_internal {
 
-// gfx938 fast path for contiguous int8/uint8 div(..., rounding_mode="trunc").
+// gfx938/gfx946 fast path for contiguous int8/uint8 div(..., rounding_mode="trunc").
 // A reciprocal plus a signed 2^-10 bias is exact over the complete 8-bit
 // domain after truncation, including the GPU's integer divide-by-zero result.
 constexpr int kDivTruncThreads = 64;
@@ -34,7 +34,7 @@ constexpr int64_t kDivFastPathThreshold = 2048 * 1024; // 限定2M
 // Env-var name for forcing the int8 fast path on/off for other arch.
 //   PYTORCH_ROCM_FAST_DIV=0  -> force-disable
 //   PYTORCH_ROCM_FAST_DIV=1  -> force-enable
-//   (unset)          -> enable only when running on gfx938
+//   (unset)          -> enable only when running on gfx938 or gfx946
 inline bool div_trunc_int8_fast_arch_enabled() {
   if (const char* e = std::getenv("PYTORCH_ROCM_FAST_DIV")) {
     if (e[0] == '0' && e[1] == '\0') return false;   // explicit off
@@ -42,11 +42,11 @@ inline bool div_trunc_int8_fast_arch_enabled() {
   }
 
   // Runtime gate: the AMD reciprocal and floating-point builtins compile on
-  // all ROCm targets, but this fast path is enabled by default only on gfx938,
+  // all ROCm targets, but this fast path is enabled by default only on gfx938 or gfx946,
   // where its correctness and performance have been validated.
   c10::DeviceIndex current_device = -1;
   AT_CUDA_CHECK(c10::cuda::GetDevice(&current_device));
-  return at::detail::getCUDAHooks().isGPUArch({"gfx938"}, current_device);
+  return at::detail::getCUDAHooks().isGPUArch({"gfx938", "gfx946"}, current_device);
 }
 #endif
 
@@ -149,7 +149,7 @@ inline bool try_div_trunc_int8_fast(TensorIteratorBase& iter) {
   }
 
 #ifdef USE_ROCM
-  // Arch gate: default to gfx938 only; override via PYTORCH_ROCM_FAST_DIV.
+  // Arch gate: default to gfx938 or gfx946; override via PYTORCH_ROCM_FAST_DIV.
   if (!div_trunc_int8_fast_arch_enabled()) {
     return false;
   }

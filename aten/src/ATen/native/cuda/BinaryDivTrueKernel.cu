@@ -27,7 +27,7 @@ constexpr char div_name[] = "div_kernel";
 namespace {
 
 // The generic ROCm path already performs FP32 division for BFloat16.  On
-// gfx938, convert two FP32 quotients back to BFloat16 with one packed VALU
+// gfx938 and gfx946, convert two FP32 quotients back to BFloat16 with one packed VALU
 // instruction instead of two scalar conversion/rounding sequences.
 constexpr int kBf16DivThreads = 512;
 constexpr int kBf16DivVectorsPerThread = 4;
@@ -36,9 +36,9 @@ constexpr int kBf16DivElementsPerBlock =
     kBf16DivThreads * kBf16DivVectorsPerThread * kBf16DivElementsPerVector;
 constexpr int64_t kBf16DivMinNumel = 4LL * 1024 * 1024;
 
-// On gfx938 this path is enabled by default.  Setting this environment
+// On gfx938 and gfx946 this path is enabled by default.  Setting this environment
 // variable to 1 bypasses the runtime architecture check for bring-up and
-// A/B tests; non-gfx938 device builds use the scalar conversion fallback.
+// A/B tests; non-gfx938/gfx946 device builds use the scalar conversion fallback.
 inline bool bf16_div_pk_force_enabled() {
   if (const char* e = std::getenv("PYTORCH_ROCM_FAST_DIV")) {
     if (e[0] == '0' && e[1] == '\0') return false;   // explicit off
@@ -46,7 +46,7 @@ inline bool bf16_div_pk_force_enabled() {
   }
   c10::DeviceIndex current_device = -1;
   AT_CUDA_CHECK(c10::cuda::GetDevice(&current_device));
-  return at::detail::getCUDAHooks().isGPUArch({"gfx938"}, current_device);
+  return at::detail::getCUDAHooks().isGPUArch({"gfx938", "gfx946"}, current_device);
 }
 
 __device__ __forceinline__ float bf16_bits_to_float(uint16_t bits) {
@@ -58,14 +58,14 @@ __device__ __forceinline__ float bf16_bits_to_float(uint16_t bits) {
 }
 
 __device__ __forceinline__ uint32_t cvt_pk_bf16(float lo, float hi) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx938__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx946__))
   uint32_t out;
-  // DTK exposes no C++ builtin for this gfx938 instruction.
+  // DTK exposes no C++ builtin for this gfx938/gfx946 instruction.
   asm volatile("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(out) : "v"(lo), "v"(hi));
   return out;
 #else
   // Other targets still compile this kernel when building a fat binary.
-  // Keep their device pass free of the gfx938-only packed instruction.
+  // Keep their device pass free of the gfx938/gfx946-only packed instruction.
   const uint32_t lo_bits = static_cast<uint32_t>(c10::BFloat16(lo).x);
   const uint32_t hi_bits = static_cast<uint32_t>(c10::BFloat16(hi).x);
   return lo_bits | (hi_bits << 16);

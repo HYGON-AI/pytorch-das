@@ -35,6 +35,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
     instantiate_device_type_tests,
+    largeTensorTest,
     onlyCPU,
     onlyCUDA,
     ops,
@@ -1413,6 +1414,79 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
         correct_output = torch.stack(correct_output)
         padded = torch.nested.to_padded_tensor(nt, pad)
         self.assertEqual(padded, correct_output)
+
+    _ADD_PADDING_OVERFLOW_PAD = -3.0
+
+    def _check_add_padding_overflow(self, ts, expected_shape):
+        nt = torch.nested.as_nested_tensor(ts)
+        padded = torch.nested.to_padded_tensor(nt, self._ADD_PADDING_OVERFLOW_PAD)
+
+        self.assertEqual(padded.shape, expected_shape)
+        self.assertGreater(padded.numel(), 2**31 - 1)
+
+        last = ts[-1]
+        self.assertEqual(
+            padded[-1][tuple(slice(0, s) for s in last.shape)],
+            last,
+            msg="data in the final batch entry is wrong",
+        )
+        tail = padded[-1].reshape(-1)[-4096:]
+        self.assertEqual(
+            tail,
+            torch.full_like(tail, self._ADD_PADDING_OVERFLOW_PAD),
+            msg="padding region of the final batch entry was not written",
+        )
+        full = ts[-2]
+        self.assertEqual(
+            padded[-2][tuple(slice(0, s) for s in full.shape)],
+            full,
+            msg="data in the full-length batch entry is wrong",
+        )
+
+    @onlyCUDA
+    @largeTensorTest("12GB", "cuda")
+    @dtypes(torch.float16)
+    def test_to_padded_tensor_dim4_large_offset(self, device, dtype):
+        B, H, L = 128, 1, 4113
+        self.assertGreater((B - 1) * H * L * L, 2**31 - 1)
+
+        lens = [8] * B
+        lens[-2] = L
+        ts = [
+            torch.full((H, n, n), float(i % 11), device=device, dtype=dtype)
+            for i, n in enumerate(lens)
+        ]
+        self._check_add_padding_overflow(ts, (B, H, L, L))
+
+    @onlyCUDA
+    @largeTensorTest("12GB", "cuda")
+    @dtypes(torch.float16)
+    def test_to_padded_tensor_dim3_large_offset(self, device, dtype):
+        B, L, D = 1024, 2098, 1024
+        self.assertGreater((B - 1) * L * D, 2**31 - 1)
+
+        lens = [4] * B
+        lens[-2] = L
+        ts = [
+            torch.full((n, D - (i % 2)), float(i % 11), device=device, dtype=dtype)
+            for i, n in enumerate(lens)
+        ]
+        self._check_add_padding_overflow(ts, (B, L, D))
+
+    @onlyCUDA
+    @largeTensorTest("12GB", "cuda")
+    @dtypes(torch.float16)
+    def test_to_padded_tensor_dim2_large_offset(self, device, dtype):
+        B, L = 1024, 2**21 + 4096
+        self.assertGreater((B - 1) * L, 2**31 - 1)
+
+        lens = [4] * B
+        lens[-2] = L
+        ts = [
+            torch.full((n,), float(i % 11), device=device, dtype=dtype)
+            for i, n in enumerate(lens)
+        ]
+        self._check_add_padding_overflow(ts, (B, L))
 
     # TODO: test noncontiguous to_padded_tensor
     # For now this tests the functionality of noncontiguous_to_padded_tensor
@@ -7119,7 +7193,7 @@ torch.cuda.synchronize()
             with torch.backends.cuda.sdp_kernel(
                 enable_flash=False, enable_mem_efficient=True, enable_math=True
             ):
-                check_forward_backward() 
+                check_forward_backward()
 
         # Test math fallback
         with torch.backends.cuda.sdp_kernel(

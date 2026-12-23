@@ -1,0 +1,100 @@
+# The test implementation lives in the versioned hcu-torch-ci package.
+# GitLab keeps only runner allocation, wheel artifacts, and report upload.
+
+.test-template:
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_IMAGE_TAG}"
+  tags:
+    - ${RUNNER_TAG}
+  needs:
+    - job: build:hcu
+      artifacts: true
+  before_script:
+    - |
+      PYTHON_VERSION="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+      PYPI_TRUSTED_HOST="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
+      DTK_ROOT="${DTK_ROOT:-${ROCM_PATH:-/opt/dtk}}"
+      if [[ ! -f "${DTK_ROOT}/env.sh" ]]; then
+        echo "ERROR: DTK image does not contain ${DTK_ROOT}/env.sh." >&2
+        exit 1
+      fi
+      source "${DTK_ROOT}/env.sh"
+      export DTK_ROOT ROCM_PATH="${DTK_ROOT}"
+      DTK_VERSION_LINE="$(head -n 1 "${DTK_ROOT}/.dtk_version")"
+      if [[ "${DTK_VERSION_LINE}" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]; then
+        DTK_RELEASE="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      else
+        echo "ERROR: invalid DTK version: ${DTK_VERSION_LINE}" >&2
+        exit 1
+      fi
+      export DTK_VERSION="${DTK_RELEASE}"
+      export DTK_WHEEL_TAG="dtk${DTK_RELEASE}"
+      export HCU_CI_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_RELEASE}/+simple/"
+      case "${DTK_RELEASE}" in
+        2604) export AICC_MAJOR_VERSION="1.0.0" ;;
+        2610|2704) export AICC_MAJOR_VERSION="2.0.0" ;;
+        *)
+          echo "ERROR: no AICC major-version mapping for DTK ${DTK_RELEASE}" >&2
+          exit 1
+          ;;
+      esac
+      echo "Detected DTK ${DTK_RELEASE} with Python ${PYTHON_VERSION}"
+    - |
+      echo "========== Installing AICC for test job =========="
+      AICC_INSTALLER_URL="${AICC_INSTALLER_URL:-${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh}"
+      AICC_MAJOR_VERSION="${AICC_MAJOR_VERSION:-1.0.0}"
+      AICC_INSTALLER="$(mktemp)"
+      trap 'rm -f -- "${AICC_INSTALLER}"' EXIT
+      wget --quiet --output-document="${AICC_INSTALLER}" -- "${AICC_INSTALLER_URL}"
+      bash "${AICC_INSTALLER}" --major "${AICC_MAJOR_VERSION}" --dtk-dir "${DTK_ROOT}"
+      test -x "${DTK_ROOT}/bin/aicc" || {
+        echo "ERROR: AICC was not installed at ${DTK_ROOT}/bin/aicc." >&2
+        exit 1
+      }
+    - |
+      rm -rf -- test-reports test/test-reports
+    - |
+      HCU_CI_TOOL_REQUIREMENT="hcu-torch-ci"
+      if [[ -n "${HCU_CI_TOOL_VERSION:-}" ]]; then
+        HCU_CI_TOOL_REQUIREMENT="${HCU_CI_TOOL_REQUIREMENT}==${HCU_CI_TOOL_VERSION}"
+      fi
+      python3 -m pip install \
+        --no-cache-dir \
+        --upgrade \
+        --force-reinstall \
+        --index-url "${HCU_CI_INDEX_URL}" \
+        --trusted-host "${PIP_TRUSTED_HOST}" \
+        "${HCU_CI_TOOL_REQUIREMENT}"
+    - |
+      PYTHON_ABI_TAG="cp${PYTHON_VERSION//./}"
+      shopt -s nullglob
+      TEST_TORCH_WHEELS=(dist/*dtk${DTK_RELEASE}*-${PYTHON_ABI_TAG}-${PYTHON_ABI_TAG}-*manylinux*.whl)
+      shopt -u nullglob
+      if [[ "${#TEST_TORCH_WHEELS[@]}" -ne 1 ]]; then
+        echo "ERROR: expected exactly one manylinux Torch wheel, found ${#TEST_TORCH_WHEELS[@]}" >&2
+        exit 1
+      fi
+      export TEST_TORCH_WHEEL="${TEST_TORCH_WHEELS[0]}"
+  script:
+    - |
+      TEST_ARGS=(
+        --mode "${HCU_TEST_SUITE}"
+        --repo "${CI_PROJECT_DIR}"
+        --torch-wheel "${TEST_TORCH_WHEEL}"
+      )
+      if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+        TEST_ARGS+=(--devices "${HIP_VISIBLE_DEVICES}")
+      fi
+      hcu-torch-ci run "${TEST_ARGS[@]}"
+  after_script:
+    - |
+      if [ -d test/test-reports ]; then
+        cp -R test/test-reports/ test-reports/
+      fi
+  artifacts:
+    when: always
+    paths:
+      - test-reports/
+    reports:
+      junit: test-reports/hcu-summary/junit.xml
+    expire_in: 7d

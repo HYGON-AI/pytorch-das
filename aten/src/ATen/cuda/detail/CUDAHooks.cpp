@@ -562,7 +562,7 @@ const std::vector<std::string>& CUDAHooks::getHipblasltPreferredArchs() const {
 
 const std::vector<std::string>& CUDAHooks::getHipblasltSupportedArchs() const {
   static const std::vector<std::string> archs = {
-    "gfx90a", "gfx928", "gfx936", "gfx938", "gfx942",
+    "gfx90a", "gfx928", "gfx936", "gfx938", "gfx946", "gfx942",
 #if ROCM_VERSION >= 60300
     "gfx1100", "gfx1101", "gfx1103", "gfx1200", "gfx1201", "gfx908",
 #endif

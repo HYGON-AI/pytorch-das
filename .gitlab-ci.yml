@@ -1,0 +1,188 @@
+# PyTorch HCU GitLab CI Pipeline
+# ============================================================
+# Prerequisites:
+#   - The DTK build image is available in the internal Harbor registry.
+#   - Triton, torchvision, and flash-attn are available from the internal PyPI.
+#   - devpi_nightly_password is a CI variable available to upload jobs and must
+#     be masked.
+#   - HARBOR_SITE, PYPI_URL, and RESOURCE_SERVER_URL are configured as project
+#     CI variables rather than committed internal hosts.
+#   - DTK2604_DEPENDENCY_1 and DTK2604_DEPENDENCY_2 are protected project CI
+#     variables used by scripts/build_hcu.sh for the DTK 26.04 compatibility fix.
+#   - GitLab test runners use the `nmz` and `bw` tags.
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "2.13.0-dev"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
+    - when: never
+
+default:
+  interruptible: true
+
+stages:
+  - quality-gate
+  - build
+  - test-basic
+  - test-full
+  - publish
+
+variables:
+  DEFAULT_DTK_DOCKER_IMAGE: "${HARBOR_SITE}/hcu/base/dtk:26.10-rockylinux8.6-py3.12"
+  # Run pipeline defaults to the two-environment full test. Set MANUAL_FULL_TEST=false
+  # to build and upload one image selected by MANUAL_DTK_IMAGE_TAG:
+  #   26.04-rockylinux8.6-py3.10
+  #   26.04-rockylinux8.6-py3.12
+  #   26.10-rockylinux8.6-py3.12
+  #   27.04-rockylinux8.6-py3.12
+  MANUAL_FULL_TEST: "true"
+  MANUAL_DTK_IMAGE_TAG: "27.04-rockylinux8.6-py3.12"
+  DTK_ROOT: "/opt/dtk"
+  DEVPI_URL: "${PYPI_URL}"
+  TORCH_VERSION: "2.13.0"
+  AICC_INSTALLER_URL: "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+  GIT_SUBMODULE_STRATEGY: none
+  GIT_DEPTH: 0
+
+include:
+  - local: .gitlab/ci/templates/build.yml
+  - local: .gitlab/ci/templates/test.yml
+
+# Shared matrices keep the supported CI environments in one place.
+.dtk-build-upload-matrix:
+  parallel:
+    matrix:
+      - DTK_IMAGE_TAG:
+          - "26.04-rockylinux8.6-py3.10"
+          - "26.04-rockylinux8.6-py3.12"
+          - "26.10-rockylinux8.6-py3.12"
+          - "27.04-rockylinux8.6-py3.12"
+
+.dtk-test-matrix:
+  parallel:
+    matrix:
+      - DTK_IMAGE_TAG:
+          - "26.04-rockylinux8.6-py3.10"
+        RUNNER_TAG: ["bw"]
+      - DTK_IMAGE_TAG:
+          - "26.10-rockylinux8.6-py3.12"
+        RUNNER_TAG: ["nmz"]
+
+quality-gate:
+  stage: quality-gate
+  image: ${DEFAULT_DTK_DOCKER_IMAGE}
+  tags:
+    - nmz
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "2.13.0-dev"'
+  variables:
+    GIT_STRATEGY: clone
+  before_script:
+    - |
+      PYPI_TRUSTED_HOST="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
+  script:
+    - python3 -m pip install 'hygon_quality_gate[scanners]' -i "${PYPI_URL}/nightly/dtk/+simple/" --trusted-host "${PIP_TRUSTED_HOST}"
+    - python3 -m hygon_pr_gate.install_tools
+    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+    - quality-pr-scan --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "${CI_COMMIT_SHA}"
+
+build:hcu:
+  stage: build
+  extends: [.build-template, .dtk-build-upload-matrix]
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_IMAGE_TAG}"
+  tags:
+    - nmz
+  variables:
+    USE_ROCM: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && ($DTK_IMAGE_TAG == "26.04-rockylinux8.6-py3.10" || $DTK_IMAGE_TAG == "26.10-rockylinux8.6-py3.12")'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST == "true" && ($DTK_IMAGE_TAG == "26.04-rockylinux8.6-py3.10" || $DTK_IMAGE_TAG == "26.10-rockylinux8.6-py3.12")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST != "true" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
+    - when: never
+
+test:mr:
+  stage: test-basic
+  extends: [.test-template, .dtk-test-matrix]
+  timeout: 12h
+  variables:
+    HCU_TEST_SUITE: "mr"
+    HIP_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+
+test:nn:
+  stage: test-basic
+  extends: [.test-template, .dtk-test-matrix]
+  timeout: 4h
+  variables:
+    HCU_TEST_SUITE: "nn"
+    HIP_VISIBLE_DEVICES: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - when: never
+
+test:full:
+  stage: test-full
+  extends: [.test-template, .dtk-test-matrix]
+  timeout: 72h
+  variables:
+    HCU_TEST_SUITE: "full"
+    HIP_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+    RUNNER_SCRIPT_TIMEOUT: "71h30m"
+    RUNNER_AFTER_SCRIPT_TIMEOUT: "10m"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST == "true"'
+    - when: never
+
+upload:hcu:
+  stage: publish
+  extends: .dtk-build-upload-matrix
+  interruptible: false
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_IMAGE_TAG}"
+  tags:
+    - nmz
+  needs:
+    - job: build:hcu
+      artifacts: true
+  before_script:
+    - |
+      DTK_RELEASE="${DTK_IMAGE_TAG%%-*}"
+      export DTK_VERSION="${DTK_RELEASE//./}"
+      PYTHON_VERSION="${DTK_IMAGE_TAG##*-py}"
+      export PYTHON_ABI="cp${PYTHON_VERSION//./}"
+      export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+      PYPI_TRUSTED_HOST="${PIP_INDEX_URL#*://}"
+      export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
+      echo "Using DTK ${DTK_VERSION} Python package index: ${PIP_INDEX_URL}"
+      CIUPLOAD_REQUIREMENT="CIUpload"
+      if [[ -n "${CIUPLOAD_VERSION:-}" ]]; then
+        CIUPLOAD_REQUIREMENT="${CIUPLOAD_REQUIREMENT}==${CIUPLOAD_VERSION}"
+      fi
+      python3 -m pip install --no-cache-dir --upgrade "${CIUPLOAD_REQUIREMENT}"
+  script:
+    - |
+      DTK_WHEEL_TAG="dtk${DTK_VERSION}"
+      CIUpload NIGHTLY \
+        --password "${devpi_nightly_password}" \
+        --dtk_version "${DTK_VERSION}" \
+        --record \
+        -f output/*${DTK_WHEEL_TAG}*-${PYTHON_ABI}-${PYTHON_ABI}-*manylinux*.whl
+  rules:
+    # Publish the wheels produced after changes are merged to the development branch.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "2.13.0-dev"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "2.13.0-dev" && $MANUAL_FULL_TEST != "true" && $DTK_IMAGE_TAG == $MANUAL_DTK_IMAGE_TAG'
+    - when: never

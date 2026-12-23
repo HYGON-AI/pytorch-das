@@ -173,7 +173,7 @@ def evaluate_platform_supports_fp8():
         if torch.version.hip:
             archs = ['gfx94']
             if ROCM_VERSION >= (6, 3):
-                archs.extend(['gfx120', 'gfx938','gfx92a'])
+                archs.extend(['gfx120', 'gfx938','gfx946','gfx92a'])
             if ROCM_VERSION >= (6, 5):
                 archs.append('gfx95')
             for arch in archs:
@@ -204,7 +204,8 @@ def evaluate_platform_supports_mx_gemm():
     if torch.cuda.is_available():
         if torch.version.hip:
             if ROCM_VERSION >= (7, 0):
-                return 'gfx950' in torch.cuda.get_device_properties(0).gcnArchName
+                arch = torch.cuda.get_device_properties(0).gcnArchName.split(':', 1)[0]
+                return arch in ('gfx946', 'gfx950')
         else:
             return SM100OrLater
     return False

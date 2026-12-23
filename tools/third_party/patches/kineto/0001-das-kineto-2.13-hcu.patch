@@ -223,20 +223,201 @@ index 797b10c9518b67e020ef39109a495d7d9187c5d8..9c7c04a2e424cb5d778bd011175c8065
      if (item->type != ROCTRACER_ACTIVITY_ASYNC) {
        continue;
      }
+diff --git a/libkineto/src/RocprofActivity.h b/libkineto/src/RocprofActivity.h
+index 43e0ecf9401ac6814b7ce389db295a0278412efa..9efaab38ce46536a088d357213541da05023440f 100644
+--- a/libkineto/src/RocprofActivity.h
++++ b/libkineto/src/RocprofActivity.h
+@@ -73,7 +73,7 @@ struct RocprofActivity : public ITraceActivity {
+   }
+ 
+  protected:
+-  const T& activity_;
++  const T activity_;
+   const ITraceActivity* linked_{nullptr};
+   std::unordered_map<std::string, std::string> metadata_;
+ };
+diff --git a/libkineto/src/RocprofActivityApi.cpp b/libkineto/src/RocprofActivityApi.cpp
+index aa61d5ecccedc0cf6b188b78c018101293526a09..163592074aee360ccd5afe18c9110338f57e3715 100644
+--- a/libkineto/src/RocprofActivityApi.cpp
++++ b/libkineto/src/RocprofActivityApi.cpp
+@@ -138,7 +138,7 @@ int RocprofActivityApi::processActivities(
+         !isLogged(ActivityType::CUDA_RUNTIME)) {
+       filtered = true;
+     } else {
+-      switch (reinterpret_cast<rocprofAsyncRow*>(item)->domain) {
++      switch (reinterpret_cast<rocprofAsyncRow*>(item.get())->domain) {
+         case ROCPROFILER_BUFFER_TRACING_MEMORY_COPY:
+           if (!isLogged(ActivityType::GPU_MEMCPY))
+             filtered = true;
+@@ -163,7 +163,7 @@ int RocprofActivityApi::processActivities(
+         item->begin = libkineto::get_time_converter()(item->begin);
+         item->end = libkineto::get_time_converter()(item->end);
+       }
+-      handler(item);
++      handler(item.get());
+       ++count;
+     }
+   }
 diff --git a/libkineto/src/RocprofLogger.cpp b/libkineto/src/RocprofLogger.cpp
-index 3c23e9786223ede22adbd37d29db21dc20a46259..b212759aa91e751ee7c43f152db71b898ac07671 100644
+index 3c23e9786223ede22adbd37d29db21dc20a46259..dcf74a5585d32e96c4ba825cf1cc17f5a6037e34 100644
 --- a/libkineto/src/RocprofLogger.cpp
 +++ b/libkineto/src/RocprofLogger.cpp
-@@ -586,7 +586,8 @@ void RocprofLogger::api_callback(
+@@ -493,16 +493,13 @@ void RocprofLogger::popCorrelationID(CorrelationDomain type) {
+ }
+ 
+ void RocprofLogger::clearLogs() {
+-  // CuptiActivityProfiler clears this before the output Loggers use the data
+-  // for (auto &row : rows_)
+-  //  delete row;
+   rows_.clear();
+   for (int i = 0; i < CorrelationDomain::size; ++i) {
+     externalCorrelations_[i].clear();
+   }
+ }
+ 
+-void RocprofLogger::insert_row_to_buffer(rocprofBase* row) {
++void RocprofLogger::insert_row_to_buffer(std::unique_ptr<rocprofBase> row) {
+   RocprofLogger* dis = &singleton();
+   std::lock_guard<std::mutex> lock(dis->rowsMutex_);
+   if (dis->rows_.size() >= dis->maxBufferSize_) {
+@@ -511,7 +508,7 @@ void RocprofLogger::insert_row_to_buffer(rocprofBase* row) {
+         << dis->maxBufferSize_ << ") - terminating tracing";
+     return;
+   }
+-  dis->rows_.push_back(row);
++  dis->rows_.push_back(std::move(row));
+ }
+ 
+ void RocprofLogger::code_object_callback(
+@@ -569,7 +566,7 @@ void RocprofLogger::api_callback(
+             ,
+             &args);
+ 
+-        rocprofKernelRow* row = new rocprofKernelRow(
++        auto row = std::make_unique<rocprofKernelRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -586,8 +583,9 @@ void RocprofLogger::api_callback(
              args.gridSize.y,
              args.gridSize.z,
              args.groupSize,
 -            args.stream);
+-        insert_row_to_buffer(row);
 +            args.stream,
 +            std::string{});
-         insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
  
        }
+       // Copy Records
+@@ -600,7 +598,7 @@ void RocprofLogger::api_callback(
+             ,
+             &args);
+ 
+-        rocprofCopyRow* row = new rocprofCopyRow(
++        auto row = std::make_unique<rocprofCopyRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -613,7 +611,7 @@ void RocprofLogger::api_callback(
+             args.size,
+             args.copyKind,
+             args.stream);
+-        insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
+       }
+       // Malloc Records
+       else if (isMallocApi(record.operation)) {
+@@ -625,7 +623,7 @@ void RocprofLogger::api_callback(
+             1 /*max_deref*/
+             ,
+             &args);
+-        rocprofMallocRow* row = new rocprofMallocRow(
++        auto row = std::make_unique<rocprofMallocRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -635,11 +633,11 @@ void RocprofLogger::api_callback(
+             endTime,
+             args.ptr,
+             args.size);
+-        insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
+       }
+       // Default Records
+       else {
+-        rocprofRow* row = new rocprofRow(
++        auto row = std::make_unique<rocprofRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -647,7 +645,7 @@ void RocprofLogger::api_callback(
+             systemThreadId(),
+             startTime,
+             endTime);
+-        insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
+       }
+       // External correlation
+       static RocprofLogger* dis = &singleton();
+@@ -695,7 +693,7 @@ void RocprofLogger::buffer_callback(
+             ? kernel_it->second
+             : "<unknown kernel>";
+ 
+-        rocprofAsyncRow* row = new rocprofAsyncRow(
++        auto row = std::make_unique<rocprofAsyncRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -705,7 +703,7 @@ void RocprofLogger::buffer_callback(
+             record.start_timestamp,
+             record.end_timestamp,
+             kernel_name);
+-        insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
+       } else if (header->kind == ROCPROFILER_BUFFER_TRACING_MEMORY_COPY) {
+         auto& record =
+             *(static_cast<rocprofiler_buffer_tracing_memory_copy_record_t*>(
+@@ -718,7 +716,7 @@ void RocprofLogger::buffer_callback(
+             ? agent_it->second.logical_node_type_id
+             : -1;
+ 
+-        rocprofAsyncRow* row = new rocprofAsyncRow(
++        auto row = std::make_unique<rocprofAsyncRow>(
+             record.correlation_id.internal,
+             record.kind,
+             record.operation,
+@@ -728,7 +726,7 @@ void RocprofLogger::buffer_callback(
+             record.start_timestamp,
+             record.end_timestamp,
+             "");
+-        insert_row_to_buffer(row);
++        insert_row_to_buffer(std::move(row));
+       }
+     }
+   }
+diff --git a/libkineto/src/RocprofLogger.h b/libkineto/src/RocprofLogger.h
+index a13d8d0c971b6eb3242b63f6511a207c4b0fcd7a..59c10416d0d49d4bce9bc4af22a7d6f2a05d9bcf 100644
+--- a/libkineto/src/RocprofLogger.h
++++ b/libkineto/src/RocprofLogger.h
+@@ -54,7 +54,7 @@ class RocprofLogger {
+   bool registered_{false};
+   void endTracing();
+ 
+-  static void insert_row_to_buffer(rocprofBase* row);
++  static void insert_row_to_buffer(std::unique_ptr<rocprofBase> row);
+ 
+   //
+   static void api_callback(rocprofiler_callback_tracing_record_t record,
+@@ -72,7 +72,7 @@ class RocprofLogger {
+ 
+   // Api callback data
+   uint32_t maxBufferSize_{5000000}; // 5M GPU runtime/kernel events.
+-  std::vector<rocprofBase*> rows_;
++  std::vector<std::unique_ptr<rocprofBase>> rows_;
+   std::mutex rowsMutex_;
+ 
+   // This vector collects pairs of correlationId and their respective
 diff --git a/libkineto/src/RoctracerActivity.h b/libkineto/src/RoctracerActivity.h
 index 52777f738615c96e0fa57d2c5771a04e9c5f75cc..f40261b814e6862f67226766c640c21200f384b9 100644
 --- a/libkineto/src/RoctracerActivity.h

@@ -6244,7 +6244,6 @@ print(value, end="")
 
     @unittest.skipIf(not TEST_PYNVML, "pynvml/hcusmi is not available")
     @unittest.skipIf(not torch.cuda._HAS_HCUSMI, "hcusmi is not installed")
-    @skipIfRocmArch(MI300_ARCH)
     def test_hcusmi_clock_speed(self):
         self.assertTrue(torch.cuda.clock_rate() >= 0)
 

@@ -869,6 +869,11 @@ def build_deps() -> None:
             return
 
     check_pydep("yaml", "pyyaml")
+    # USE_AICC=1: point CMake's native HIP language at the aicc driver.
+    # aicc is a standalone executable, so it is selected in LoadHIP.cmake
+    # from USE_AICC directly rather than via HIP_CLANG_PATH.
+    if str2bool(os.environ.get("USE_AICC", "0")):
+        report(f"-- USE_AICC=1: HIP compiler will be {os.environ.get('ROCM_PATH', '/opt/dtk')}/bin/aicc")
     build_pytorch(
         version=TORCH_VERSION,
         cmake_python_library=CMAKE_PYTHON_LIBRARY.as_posix(),

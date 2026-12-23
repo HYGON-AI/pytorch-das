@@ -10,9 +10,16 @@
 #include <miopen/miopen.h>
 #include <miopen/version.h>
 
-#if MIOPEN_VERSION_MAJOR > 3 || (MIOPEN_VERSION_MAJOR == 3 && MIOPEN_VERSION_MINOR >= 4)
-// miopen 3.4 moved find mode from private header to public header
+// DTK publishes Find Mode in MIOpen 2.20. Upstream publishes it in 3.4.
+#if defined(PYTORCH_DTK_VERSION)
+#define AT_MIOPEN_HAS_CONVOLUTION_FIND_MODE \
+  (MIOPEN_VERSION_MAJOR > 2 || (MIOPEN_VERSION_MAJOR == 2 && MIOPEN_VERSION_MINOR >= 20))
 #else
+#define AT_MIOPEN_HAS_CONVOLUTION_FIND_MODE \
+  (MIOPEN_VERSION_MAJOR > 3 || (MIOPEN_VERSION_MAJOR == 3 && MIOPEN_VERSION_MINOR >= 4))
+#endif
+
+#if !AT_MIOPEN_HAS_CONVOLUTION_FIND_MODE
 // from miopen_internal.h
 extern "C" {
 
@@ -26,3 +33,5 @@ miopenStatus_t miopenSetConvolutionFindMode(
     miopenConvolutionFindMode_t findMode);
 }
 #endif
+
+#undef AT_MIOPEN_HAS_CONVOLUTION_FIND_MODE

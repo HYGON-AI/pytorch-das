@@ -1,0 +1,63 @@
+# HCU build template: prepare the merge result for merge requests, then use the
+# DTK preinstalled in the job image to build and package wheels.
+
+.build-template:
+  timeout: 3h15m
+  variables:
+    RUNNER_SCRIPT_TIMEOUT: "3h"
+  before_script:
+    - |
+      gcc --version
+      g++ --version
+      python3 --version
+      PYPI_TRUSTED_HOST="${PYPI_URL#*://}"
+      export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
+      if [ "${CI_PIPELINE_SOURCE}" = "merge_request_event" ]; then
+        test -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || { echo "ERROR: merge request target branch is empty"; exit 1; }
+        git config user.email "ci@gitlab"
+        git config user.name "GitLab CI"
+        git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+        git merge "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --no-edit
+      fi
+      export DTK_ROOT="${DTK_ROOT:-/opt/dtk}"
+      test -f "${DTK_ROOT}/env.sh"
+      DTK_VERSION_LINE="$(head -n 1 "${DTK_ROOT}/.dtk_version")"
+      if [[ "${DTK_VERSION_LINE}" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]; then
+        DTK_VERSION="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+      else
+        echo "ERROR: invalid DTK version: ${DTK_VERSION_LINE}" >&2
+        exit 1
+      fi
+      PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION}/+simple/"
+      export PIP_INDEX_URL
+      PYPI_TRUSTED_HOST="${PIP_INDEX_URL#*://}"
+      export PIP_TRUSTED_HOST="${PYPI_TRUSTED_HOST%%[:/]*}"
+      echo "Using DTK ${DTK_VERSION} Python package index: ${PIP_INDEX_URL}"
+  script:
+    - |
+      set -eo pipefail
+      bash scripts/build_hcu.sh --third-party-archive 2>&1 | tee build.log
+    - |
+      set -eo pipefail
+      MANYLINUX_OUTPUT_DIR="${CI_PROJECT_DIR}/dist" bash scripts/build_hcu_manylinux.sh 2>&1 | tee -a build.log
+    - |
+      set -eo pipefail
+      CIUPLOAD_REQUIREMENT="CIUpload"
+      if [[ -n "${CIUPLOAD_VERSION:-}" ]]; then
+        CIUPLOAD_REQUIREMENT="${CIUPLOAD_REQUIREMENT}==${CIUPLOAD_VERSION}"
+      fi
+      python3 -m pip install --no-cache-dir --upgrade "${CIUPLOAD_REQUIREMENT}" 2>&1 | tee -a build.log
+      GIT_COMMIT="$(git rev-parse --short=6 HEAD)"
+      CIUpload REPAIR \
+        --dtk_version "${DTK_VERSION}" \
+        --git_commit "${GIT_COMMIT}" \
+        --outputdir output \
+        -f dist/*manylinux*.whl 2>&1 | tee -a build.log
+  artifacts:
+    when: always
+    paths:
+      - build.log
+      - dist/*.whl
+      - output/*manylinux*.whl
+      - build/bin/
+    expire_in: 7d

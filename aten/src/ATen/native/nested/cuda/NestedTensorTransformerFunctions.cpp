@@ -189,7 +189,7 @@ Tensor NestedTensor_to_padded_tensor_cuda(
     int64_t output_batch_size = new_size[0];
     // TODO: Remove need for cat here
     at::Tensor metadata = at::cat({offsets, nt_sizes.reshape(-1)});
-    metadata = metadata.to(at::Device(kCUDA), at::kInt);
+    metadata = metadata.to(at::Device(kCUDA), at::kLong);
 
     std::vector<Tensor> split =
         at::split_with_sizes(metadata, {offsets.numel(), nt_sizes.numel()}, 0);
@@ -203,8 +203,8 @@ Tensor NestedTensor_to_padded_tensor_cuda(
               nt_buffer.const_data_ptr<scalar_t>(),
               output.data_ptr<scalar_t>(),
               (scalar_t)(padding),
-              offsets.const_data_ptr<int>(),
-              nt_sizes.const_data_ptr<int>(),
+              offsets.const_data_ptr<int64_t>(),
+              nt_sizes.const_data_ptr<int64_t>(),
               input_dim,
               new_size,
               batch_size,

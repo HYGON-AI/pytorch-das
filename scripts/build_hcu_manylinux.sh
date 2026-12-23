@@ -59,6 +59,15 @@ export PLATFORM
 
 DTK_BUILD_VERSION="$(tr -d '.[:space:]' < "${DTK_ROOT}/.info/rocm_version" 2>/dev/null || true)"
 
+# Same release detection as scripts/build_hcu.sh, used to pick the exclusion set.
+DTK_RELEASE=""
+if [ -f "${DTK_ROOT}/.dtk_version" ]; then
+    DTK_VERSION_LINE="$(head -n 1 "${DTK_ROOT}/.dtk_version")"
+    if [[ "${DTK_VERSION_LINE}" =~ ^DTK[-_]([0-9]+)\.([0-9][0-9])([._-]|$) ]]; then
+        DTK_RELEASE="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+fi
+
 shopt -s nullglob
 WHEELS=("${PYTORCH_ROOT}"/dist/*-linux_x86_64.whl)
 shopt -u nullglob
@@ -109,6 +118,14 @@ selected_auditwheel_excludes=(
     'libhipprof*'
     'libomp.so*'
 )
+
+if [ "${DTK_RELEASE}" = "2704" ]; then
+    selected_auditwheel_excludes+=(
+        'libroctracer64*'
+        'libroctx64*'
+        'libhyfile*'
+    )
+fi
 
 auditwheel_excludes=()
 for library in "${selected_auditwheel_excludes[@]}"; do

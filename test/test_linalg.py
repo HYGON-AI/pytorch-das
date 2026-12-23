@@ -9023,6 +9023,59 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
             self.assertEqual(out_accelerator.cpu(), out_cpu)
 
 
+class TestLinalgSVD(TestCase):
+    @skipCPUIfNoLapack
+    @skipCUDAIfNoCusolver
+    @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
+    @dtypesIfMPS(torch.float32, torch.complex64)
+    def test_svd_ill_conditioned(self, device, dtype):
+        # Small columns must still undergo Jacobi rotations: skipping them at
+        # an absolute epsilon cutoff breaks orthogonality and inflates sigma.
+        q = torch.linalg.qr(torch.randn(16, 32, 32, dtype=dtype)).Q
+        v = torch.linalg.qr(torch.randn(16, 32, 32, dtype=dtype)).Q
+        A = (q * torch.logspace(-5, 0, 32, dtype=q.real.dtype)) @ v.mH
+        cpu_s = torch.linalg.svdvals(A)
+        U, S, Vh = (t.cpu() for t in torch.linalg.svd(A.to(device), full_matrices=False))
+        eye = torch.eye(32, dtype=dtype).expand(16, 32, 32)
+        self.assertEqual(U.mH @ U, eye, atol=1e-4, rtol=1e-4)
+        self.assertEqual(Vh @ Vh.mH, eye, atol=1e-4, rtol=1e-4)
+        self.assertEqual((U * S.unsqueeze(-2)) @ Vh, A, atol=1e-4, rtol=1e-4)
+        self.assertEqual(S, cpu_s, atol=1e-5, rtol=1e-4)
+        self.assertEqual(
+            (S > 1e-4 * S[..., :1]).sum(-1),
+            (cpu_s > 1e-4 * cpu_s[..., :1]).sum(-1),
+        )
+
+    @onlyCUDA
+    @skipCUDAIfNoCusolver
+    @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
+    @parametrize("shape", [(3, 32, 32), (3, 40, 33), (3, 33, 40), (3, 5, 3)], name_fn=lambda shape: "x".join(map(str, shape)))
+    @parametrize("full_matrices", [False, True])
+    def test_svd_ill_conditioned_recompute(self, device, dtype, shape, full_matrices):
+        # On ROCm, matrices whose singular values gesvdj cannot resolve are recomputed. kappa = 1e10 triggers
+        # that in every precision; the first matrix is well-conditioned so the batch mixes both paths.
+        b, m, n = shape
+        k = min(m, n)
+        ref_dtype = torch.complex128 if dtype.is_complex else torch.float64
+        q = torch.linalg.qr(torch.randn(b, m, k, dtype=ref_dtype)).Q
+        v = torch.linalg.qr(torch.randn(b, n, k, dtype=ref_dtype)).Q
+        sigma = torch.logspace(0, -10, k, dtype=torch.float64).repeat(b, 1)
+        sigma[0] = torch.logspace(0, -1, k, dtype=torch.float64)
+        A = ((q * sigma.unsqueeze(-2)) @ v.mH).to(dtype)
+        ref = torch.linalg.svdvals(A.to(ref_dtype))
+        # S_max = 1, so a backward-stable SVD is accurate to a small multiple of eps in absolute terms; the
+        # orthogonality and reconstruction errors also grow with the dimension
+        eps = torch.finfo(dtype).eps
+        atol = 200 * eps
+        vec_atol = 10 * max(m, n) * eps
+        U, S, Vh = (t.cpu().to(ref_dtype) for t in torch.linalg.svd(A.to(device), full_matrices=full_matrices))
+        self.assertEqual(S.real, ref, atol=atol, rtol=0)
+        self.assertEqual(torch.linalg.svdvals(A.to(device)).cpu().double(), ref, atol=atol, rtol=0)
+        self.assertEqual(U.mH @ U, torch.eye(U.shape[-1], dtype=ref_dtype).expand_as(U.mH @ U), atol=vec_atol, rtol=0)
+        self.assertEqual(Vh @ Vh.mH, torch.eye(Vh.shape[-2], dtype=ref_dtype).expand_as(Vh @ Vh.mH), atol=vec_atol, rtol=0)
+        self.assertEqual((U[..., :k] * S.unsqueeze(-2)) @ Vh[..., :k, :], A.to(ref_dtype), atol=vec_atol, rtol=0)
+
+
 class TestLinalgCudaOnly(TestCase):
     """CUDA/ROCm-specific linalg tests (TunableOp, backend library selection)."""
 

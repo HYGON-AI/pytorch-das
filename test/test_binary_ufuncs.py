@@ -1321,18 +1321,18 @@ class TestBinaryUfuncsDevice(TestCase):
     @onlyCUDA
     @dtypes(torch.int8, torch.uint8)
     def test_div_trunc_int8_fast(self, device, dtype):
-        # ROCm-only -- the gfx938 fast path doesn't exist on CUDA builds.
+        # ROCm-only -- the gfx938/gfx946 fast path doesn't exist on CUDA builds.
         if not hasattr(torch, "version") or not getattr(torch.version, "hip", None):
-            self.skipTest("Not an ROCm build (gfx938 fast path absent)")
+            self.skipTest("Not an ROCm build (gfx938/gfx946 fast path absent)")
         props = torch.cuda.get_device_properties(0)
         arch = (
             getattr(props, "gcnArchName", None)
             or getattr(props, "arch", None)
             or ""
         )
-        if "gfx938" not in str(arch).lower():
+        if "gfx938" not in str(arch).lower() and "gfx946" not in str(arch).lower():
             self.skipTest(
-                f"Current arch={arch!r} is not gfx938; "
+                f"Current arch={arch!r} is not gfx938 or gfx946; "
                 f"set PYTORCH_ROCM_FAST_DIV=1 to test the rcpf path anyway"
             )
 
@@ -1423,9 +1423,9 @@ class TestBinaryUfuncsDevice(TestCase):
             or getattr(props, "arch", None)
             or ""
         )
-        if "gfx938" not in str(arch).lower():
+        if "gfx938" not in str(arch).lower() and "gfx946" not in str(arch).lower():
             self.skipTest(
-                f"Current arch={arch!r} is not gfx938; "
+                f"Current arch={arch!r} is not gfx938 or gfx946; "
                 f"set PYTORCH_ROCM_FAST_DIV=1 to test the packed BF16 path anyway"
             )
 

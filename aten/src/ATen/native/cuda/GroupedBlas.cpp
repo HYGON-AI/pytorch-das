@@ -79,7 +79,7 @@ namespace {
 bool _scaled_mm_allowed_device(bool sm90_only=false, bool sm100_only=false) {
 #ifdef USE_ROCM
   static const std::vector<std::string> archs = {
-    "gfx942","gfx938","gfx92a",
+    "gfx942","gfx938","gfx946","gfx92a",
 #if ROCM_VERSION >= 60300
     "gfx1200", "gfx1201",
 #endif
@@ -728,7 +728,7 @@ std::optional<c10::ScalarType> out_dtype) {
 #if defined(USE_ROCM_CK_GEMM)
   // ifdef USE_ROCM_CK_GEMM is required since ROCm systems w/o CK should not call ck path.
   // To enable CK path, use env variable ROCM_ALLOW_GROUP_GEMM_CK=1.
-  if (at::globalContext().rocmAllowGroupGemmCk() && at::detail::getCUDAHooks().isGPUArch({"gfx942", "gfx950", "gfx90a", "gfx928", "gfx936", "gfx938", "gfx92a"})) {
+  if (at::globalContext().rocmAllowGroupGemmCk() && at::detail::getCUDAHooks().isGPUArch({"gfx942", "gfx950", "gfx90a", "gfx928", "gfx936", "gfx938", "gfx946", "gfx92a"})) {
     at::hip::detail::group_gemm_ck(mat_a, mat_b, offs, bias, out);
   } else
 #endif //USE_ROCM_CK_GEMM
