@@ -16,6 +16,7 @@ from torch._inductor.virtualized import V
 from torch.nn.attention.flex_attention import _Backend
 from torch.utils._sympy.functions import FloorDiv, Mod
 
+from ... import config
 from ...ir import ComputedBuffer, ExternKernel, FixedLayout, TensorBox
 from ...lowering import empty, empty_strided, lowerings, register_lowering, to_dtype
 from ...select_algorithm import (
@@ -72,6 +73,116 @@ def _sanitize_kernel_options_for_triton(
     return sanitized, backend
 
 
+def _rocm_flex_policy(query, key, value, q_block, kv_block):
+    """Use the actual input device. Do not specialize symbolic sizes for tuning."""
+    policy = config.rocm.flex_attention_policy
+    if policy not in ("optimized", "auto"):
+        return "off"
+    device = query.get_device()
+    if (
+        not torch.version.hip
+        or device.type != "cuda"
+        or config.deterministic
+        or not isinstance(q_block, (int, sympy.Integer))
+        or not isinstance(kv_block, (int, sympy.Integer))
+        or q_block != 128
+        or kv_block != 128
+        or any(t.get_dtype() != torch.bfloat16 for t in (query, key, value))
+    ):
+        return "off"
+    shapes = [t.get_size() for t in (query, key, value)]
+    if any(
+        not isinstance(dim, (int, sympy.Integer)) for shape in shapes for dim in shape
+    ):
+        return "off"
+    (b, h, q, d), (bk, hk, kv, dk), vs = shapes
+    if (
+        b != bk
+        or h != hk
+        or tuple(vs) != (bk, hk, kv, dk)
+        or d != 128
+        or dk != 128
+        or min(b, h, q, kv) <= 0
+        or q % q_block
+        or kv % kv_block
+        # Head-first moves the tile count to grid.z (limit 65535).
+        or q // 16 + kv // 16 > 65535
+    ):
+        return "off"
+    props = torch.cuda.get_device_properties(device)
+    arch = (getattr(props, "gcnArchName", None) or "").partition(":")[0]
+    if arch not in ("gfx936", "gfx938"):
+        return "off"
+    return "auto"
+
+
+def _flex_schedules(configs, policy, options, *, backward):
+    """Add a bounded number of schedules independently of the tile search space."""
+    native = [(c, False, 0) for c in configs]
+    if policy == "off" or not native:
+        return native
+
+    from ...template_heuristics.triton import ROCmConfigHeuristic
+
+    prefix = "bwd_" if backward else "fwd_"
+    if backward:
+        tuned = ROCmConfigHeuristic.optimized_flex_bwd_config()
+        keys = ("BLOCK_M1", "BLOCK_N1", "BLOCK_M2", "BLOCK_N2")
+    else:
+        tuned = ROCmConfigHeuristic.optimized_flex_fwd_config()
+        keys = ("BLOCK_M", "BLOCK_N")
+
+    # Respect explicit user overrides and avoid combining untested options.
+    for key in (*keys, "num_warps", "num_stages"):
+        expected = getattr(tuned, key.lower())
+        if any(options.get(k, expected) != expected for k in (key, prefix + key)):
+            return native
+    for key in ("USE_TMA", "BLOCKS_ARE_CONTIGUOUS", "num_consumer_groups"):
+        if options.get(key) or options.get(prefix + key):
+            return native
+    for key, val in (
+        ("IS_DIVISIBLE", True),
+        ("GQA_SHARED_HEADS", 1),
+        ("QK_HEAD_DIM", 128),
+        ("V_HEAD_DIM", 128),
+        ("SPARSE_Q_BLOCK_SIZE", 128),
+        ("SPARSE_KV_BLOCK_SIZE", 128),
+    ):
+        if any(options.get(k, val) != val for k in (key, prefix + key)):
+            return native
+
+    # Inductor benchmarks multiple choices even without max_autotune. Keep the
+    # native choices first so equal timings and empty results favor native.
+    if not backward:
+        return [*native, (tuned, True, 0)]
+
+    # Limit cold compilation to two additional dK/dV tiles in ordinary mode.
+    schedules = native
+    if config.max_autotune:
+        schedules.append((tuned, True, 0))
+    schedules.append((tuned, True, 1))
+    if config.max_autotune:
+        schedules.append((tuned, False, 1))
+    if "BLOCK_M1" not in options and "bwd_BLOCK_M1" not in options:
+        wide = ROCmConfigHeuristic.optimized_flex_bwd_config(block_m1=32)
+        schedules.append((wide, True, 1))
+        if config.max_autotune:
+            schedules.append((wide, False, 1))
+    if config.max_autotune and config.max_autotune_flex_search_space == "EXHAUSTIVE":
+        schedules.append((tuned, True, 3))
+    return schedules
+
+
+def _set_flex_schedule(options, head_first, dkdv_stages):
+    # Internal flags are chosen by the lowering, never by kernel_options.
+    options.pop("ROCM_HEAD_FIRST", None)
+    options.pop("ROCM_DKDV_STAGES", None)
+    if head_first:
+        options["ROCM_HEAD_FIRST"] = True
+    if dkdv_stages:
+        options["ROCM_DKDV_STAGES"] = dkdv_stages
+
+
 @SymbolicGridFn
 def flex_attention_grid(batch_size, q_heads, num_queries, d_model, meta, *, cdiv):
     """How is this kernel parallelized?
@@ -79,7 +190,10 @@ def flex_attention_grid(batch_size, q_heads, num_queries, d_model, meta, *, cdiv
     Each block is responsible for iterating over blocks of keys and values calculating
     the final attention output.
     """
-    return (cdiv(num_queries, meta["BLOCK_M"]), batch_size, q_heads)
+    tiles = cdiv(num_queries, meta["BLOCK_M"])
+    if meta.get("ROCM_HEAD_FIRST", False):
+        return (q_heads, batch_size, tiles)
+    return (tiles, batch_size, q_heads)
 
 
 def get_float32_precision():
@@ -415,7 +529,16 @@ def flex_attention(
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
 
-    for conf in configs:
+    policy = _rocm_flex_policy(
+        query, key, value, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE
+    )
+    schedules = _flex_schedules(
+        configs,
+        policy,
+        original_kernel_options,
+        backward=False,
+    )
+    for conf, head_first, dkdv_stages in schedules:
         cur_kernel_options = original_kernel_options.copy()
         # Performance tuning
         # Triton parameters
@@ -460,6 +583,8 @@ def flex_attention(
                 )
             continue
 
+        _set_flex_schedule(cur_kernel_options, head_first, dkdv_stages)
+
         # ROCm specific kernargs
         for attrib in ["kpack", "matrix_instr_nonkdim", "waves_per_eu"]:
             if hasattr(conf, attrib):
@@ -490,7 +615,7 @@ def flex_attention(
             call_sizes=query.get_size(),
             **cur_kernel_options,
         )
-        if error is not None and len(configs) == 1:
+        if error is not None and len(schedules) == 1:
             raise error
     inputs_for_autotuning = (
         [
@@ -548,12 +673,12 @@ def flex_attention_backward_grid(
     parallelize over ceil_div(q_heads//kv_heads * num_key_value, key_value_block_size).
     To do this will either require atomic updates to some grad values or to have a two pass kernel design.
     """
-    return (
-        cdiv(num_queries, meta["BLOCK_M2"]) * (q_heads // kv_heads)
-        + cdiv(num_key_value, meta["BLOCK_N1"]),
-        batch_size,
-        kv_heads,
+    tiles = cdiv(num_queries, meta["BLOCK_M2"]) * (q_heads // kv_heads) + cdiv(
+        num_key_value, meta["BLOCK_N1"]
     )
+    if meta.get("ROCM_HEAD_FIRST", False):
+        return (kv_heads, batch_size, tiles)
+    return (tiles, batch_size, kv_heads)
 
 
 flex_attention_backward_template = TritonTemplate(
@@ -942,7 +1067,16 @@ def flex_attention_backward(*args, **kwargs):
 
     original_kernel_options = kernel_options.copy()
 
-    for conf in configs:
+    policy = _rocm_flex_policy(
+        query, key, value, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE
+    )
+    schedules = _flex_schedules(
+        configs,
+        policy,
+        original_kernel_options,
+        backward=True,
+    )
+    for conf, head_first, dkdv_stages in schedules:
         if (
             SPARSE_KV_BLOCK_SIZE % conf.block_n1 != 0
             or SPARSE_Q_BLOCK_SIZE % conf.block_m1 != 0
@@ -984,6 +1118,8 @@ def flex_attention_backward(*args, **kwargs):
         # Blocksparse options
         cur_kernel_options.setdefault("SPARSE_Q_BLOCK_SIZE", SPARSE_Q_BLOCK_SIZE)
         cur_kernel_options.setdefault("SPARSE_KV_BLOCK_SIZE", SPARSE_KV_BLOCK_SIZE)
+
+        _set_flex_schedule(cur_kernel_options, head_first, dkdv_stages)
 
         # ROCm specific kernargs
         for attrib in ["kpack", "matrix_instr_nonkdim", "waves_per_eu"]:

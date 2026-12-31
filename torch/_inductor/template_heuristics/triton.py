@@ -1817,6 +1817,14 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
                     kwargs["GROUP_M"] = group_m
                 yield self.triton_config(**kwargs)
 
+    @staticmethod
+    def optimized_flex_fwd_config() -> ROCmFlexConfig:
+        return ROCmFlexConfig(128, 128, 1, 4, kpack=get_default_kpack())
+
+    @staticmethod
+    def optimized_flex_bwd_config(block_m1: int = 16) -> ROCmFlexBwDConfig:
+        return ROCmFlexBwDConfig(block_m1, 64, 64, 32, 1, 4, kpack=get_default_kpack())
+
     def get_flex_attn_fwd_configs(self, head_dim: int, dtype: Any) -> list[FlexConfig]:
         flex_attn_fwd_configs: list[FlexConfig] = []
 
