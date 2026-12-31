@@ -222,9 +222,7 @@ apply_gumbel_max_trick = (
     os.environ.get("TORCHINDUCTOR_APPLY_GUMBEL_MAX_TRICK", "1") == "1"
 )
 # Enable sparse/prosfb graph and scheduler fusion passes.
-fuse_sparse_prosfb = (
-    os.environ.get("ENABLE_FUSE_SPARSE_PROSFB", "0") == "1"
-)
+fuse_sparse_prosfb = os.environ.get("ENABLE_FUSE_SPARSE_PROSFB", "0") == "1"
 
 # dead code elimination
 dce = False
@@ -539,6 +537,7 @@ inductor_default_autotune_rep = int(
 )
 
 force_use_pointer_range = os.environ.get("TORCHINDUCTOR_FORCE_POINTER_RANGE") == "1"
+
 
 # Modifies the number of autotuning choices displayed, set to None for all
 def _autotune_num_choices_displayed_default() -> int | None:
@@ -2568,6 +2567,12 @@ class xpu(cutlass):
 
 
 class rocm:
+    """Configure Inductor code generation and kernel selection on ROCm."""
+
+    # Benchmark eligible ROCm FlexAttention schedules against native choices.
+    # "optimized" is a legacy alias for "auto". "off" keeps native selection.
+    flex_attention_policy: Literal["auto", "off", "optimized"] = "auto"
+
     # Offload arch list for device code compilation, e.g. ["gfx90a", "gfx942"].
     # If empty, the `native` arch is used
     arch: list[str] = []

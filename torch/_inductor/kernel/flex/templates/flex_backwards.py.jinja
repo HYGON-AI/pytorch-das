@@ -51,12 +51,17 @@
 
     MATMUL_PRECISION = Q.dtype.element_ty
 
+    {%- if ROCM_HEAD_FIRST | default(false) %}
+    pid = tl.program_id(2).to(INDEX_DTYPE)
+    off_hkv = tl.program_id(0).to(INDEX_DTYPE)
+    {%- else %}
     pid = tl.program_id(0).to(INDEX_DTYPE)
+    off_hkv = tl.program_id(2).to(INDEX_DTYPE)
+    {%- endif %}
     NUM_KV_BLOCKS = tl.cdiv(KV_LEN, BLOCK_N1)
     NUM_Q_BLOCKS = tl.cdiv(Q_LEN, BLOCK_M2)
 
     off_zq = tl.program_id(1).to(INDEX_DTYPE) # q batch idx
-    off_hkv = tl.program_id(2).to(INDEX_DTYPE) # kv head idx
     off_zkv = off_zq % ZKV # kv batch idx
 
     SPARSE_Z = {{size("KV_NUM_BLKS", 0)}}
@@ -85,7 +90,12 @@
         SPARSE_Q_MULTIPLE = (SPARSE_Q_BLOCK_SIZE // BLOCK_M2)
         SPARSE_KV_MULTIPLE = (SPARSE_KV_BLOCK_SIZE // BLOCK_N2)
         off_hq2 = off_pid // NUM_Q_BLOCKS + off_hkv * GQA_SHARED_HEADS
+        {%- if ROCM_DKDV_STAGES | default(false) %}
+        # Visit the far end first for dQ. This is a permutation within each head.
+        start_m2_block = NUM_Q_BLOCKS - 1 - (off_pid % NUM_Q_BLOCKS)
+        {%- else %}
         start_m2_block = off_pid % NUM_Q_BLOCKS
+        {%- endif %}
         off_pid_mask = start_m2_block // SPARSE_Q_MULTIPLE
         stride_kv_num_blks_h = {{stride("KV_NUM_BLKS", 1)}}
         stride_kv_idx_h = {{stride("KV_IDX", 1)}}
@@ -637,7 +647,16 @@ def bwd_dkdv_inner(
     hi = tl.minimum(sparse_q_num_blocks * SPARSE_Q_MULTIPLE, tl.maximum(tl.cdiv(Q_LEN, BLOCK_M1), 1))
 
     offset_block = 0
+    {%- if ROCM_DKDV_STAGES | default(false) %}
+    # Derive each tile directly from the sparse row, removing the loop-carried
+    # address dependency. Pipeline depth is a separate tuning parameter.
+    for start_m in tl.range(0, hi, num_stages=ROCM_DKDV_STAGES):
+        row = tl.load(q_indices + start_m // SPARSE_Q_MULTIPLE, eviction_policy="evict_last")
+        start = row * SPARSE_Q_BLOCK_SIZE + (start_m % SPARSE_Q_MULTIPLE) * BLOCK_M1
+        offs_m1 = start + tl.arange(0, BLOCK_M1)
+    {%- else %}
     for start_m in range(0, hi):
+    {%- endif %}
         dk, dv = bwd_dkdv_block_mn(
             {{gen_argdefs()}},
             dk, dv, Q, k, v, DO, DELTA, LSE,
@@ -648,6 +667,7 @@ def bwd_dkdv_inner(
             MATMUL_PRECISION, RCP_LN2,
             IS_FULL_BLOCKS,
         )
+        {%- if not ROCM_DKDV_STAGES | default(false) %}
         # Increment pointers.
         offset = get_offset_for_next_block(
             start_m, q_indices, sparse_q_num_blocks,
@@ -655,6 +675,7 @@ def bwd_dkdv_inner(
         )
         offs_m1 += offset
         offset_block += offset
+        {%- endif %}
 
     return dk, dv
 
